@@ -90,6 +90,39 @@ def build_match_numbers(policy_numbers: List[str]) -> List[str]:
     return out
 
 
+def like_contains_patterns(policy_numbers: List[str]) -> List[str]:
+    """'%number%' LIKE patterns (%, _ and \\ escaped) for a contains match.
+
+    Numbers shorter than 6 characters are left out, the same rule as the validator.
+    """
+    out: List[str] = []
+    for p in policy_numbers:
+        p = str(p or "").strip()
+        if len(p) < 6:
+            continue
+        esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pat = f"%{esc}%"
+        if pat not in out:
+            out.append(pat)
+    return out
+
+
+# Policies are found only through commission_statement_records (never policies.number):
+# csr.policy_number LIKE '%<number>%', csr.file_uuid = cs.uuid, and the policy uuid is
+# csr.policy_uuid, which must exist in policies with cs.carrier_uuid = policies.carrier_id.
+STATEMENT_POLICY_MATCH_SQL = """EXISTS (
+      SELECT 1
+      FROM commission_statement_records csr
+      JOIN commission_statements cs
+        ON cs.uuid = csr.file_uuid
+       AND cs.agency_id = csr.agency_id
+      WHERE csr.agency_id = {agency}
+        AND csr.policy_uuid = p.uuid
+        AND cs.carrier_uuid::text = p.carrier_id::text
+        AND csr.policy_number LIKE ANY({patterns})
+  )"""
+
+
 def mismatch_commission_uuids(mismatch_payloads: List[dict]) -> List[str]:
     """Commission row ids that failed the sheet compare and will be recreated."""
     ordered: List[str] = []
@@ -143,7 +176,8 @@ def write_raw_delete_sql_md(
     sheet_policy_count: int = 0,
 ) -> str:
     """Write raw SQL only: BEGIN / DELETE / ROLLBACK. No comments or markdown."""
-    array_sql = sql_text_array(match_numbers)
+    array_sql = sql_text_array(like_contains_patterns(match_numbers))
+    match_sql = STATEMENT_POLICY_MATCH_SQL.format(agency=agency_id, patterns="\n" + array_sql + "\n")
     body = f"""BEGIN;
 
 DELETE FROM policy_commission pc
@@ -151,9 +185,7 @@ USING policies p
 WHERE pc.policy_uuid = p.uuid
   AND pc.agency_id = {agency_id}
   AND p.agency_id = {agency_id}
-  AND p.number = ANY(
-{array_sql}
-  );
+  AND {match_sql};
 COMMIT;
 
 ROLLBACK;
@@ -193,17 +225,21 @@ def run_db_preview(db_mgr: DatabaseManager, agency_id: int, match_numbers: List[
         from psycopg2.extras import RealDictCursor
 
         with db_mgr.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            patterns = like_contains_patterns(match_numbers)
+            if not patterns:
+                return {"commission_count": 0, "distinct_pol_with_comm": 0}
+            match_sql = STATEMENT_POLICY_MATCH_SQL.format(agency="%s", patterns="%s::text[]")
             cur.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS cnt,
                        COUNT(DISTINCT p.number) AS distinct_pols
                 FROM policy_commission pc
                 JOIN policies p ON p.uuid = pc.policy_uuid AND p.agency_id = pc.agency_id
                 WHERE pc.agency_id = %s
                   AND p.agency_id = %s
-                  AND p.number = ANY(%s);
+                  AND {match_sql};
                 """,
-                (agency_id, agency_id, match_numbers),
+                (agency_id, agency_id, agency_id, patterns),
             )
             row = cur.fetchone()
             return {

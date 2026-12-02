@@ -1220,13 +1220,17 @@ def _hierarchy_people(splits: list) -> Dict[str, dict]:
 
 
 def _resolve_policy_records(result_map: dict, policy_number: str) -> Tuple[Optional[str], list, str]:
-    """DB rows for one policy: the exact number first, then legacy suffix candidates.
+    """DB rows for one policy: the file number first, then legacy suffix candidates.
 
-    A suffix candidate is used only when it points at exactly one policy, the same rule
-    Stage 2 uses. People are never merged across candidates.
+    Rows come from commission_statement_records (LIKE match), so one number can point at
+    several policies. A number is used only when it points at exactly one policy.
+    People are never merged across candidates.
     """
     rows = result_map.get(policy_number) or []
     if rows:
+        uuids = {str(r.get("policy_uuid") or "").strip() for r in rows} - {""}
+        if len(uuids) > 1:
+            return None, [], f"policy number '{policy_number}' matches {len(uuids)} policies in commission statement records"
         return policy_number, list(rows), ""
     for cand in policy_suffix_candidates(policy_number):
         rows = result_map.get(cand) or []
@@ -2005,6 +2009,69 @@ def stage1_pre_validate_dataset(
                 variances[idx] = group_var
                 error_reasons[idx] = group_reason
 
+    # -------------------------------------------------------------------
+    # CHECK: Same people in every slab of a policy
+    # A person in one month band of the policy must be in all its bands. A band that lacks
+    # someone found in another band is dropped (file check error); the other bands go on.
+    # Only bands that passed every other check are changed; blank names are not people.
+    # -------------------------------------------------------------------
+    slab_people_failed = 0
+    if agent_name_col:
+        def _slab_person(idx) -> str:
+            name = " ".join(str(df_out.at[idx, agent_name_col] or "").split())
+            if name.lower() in ("", "nan", "none", "null"):
+                return ""
+            contract = str(df_out.at[idx, contract_col_s1] or "").strip().lower() if contract_col_s1 else ""
+            if contract == "agency" or _is_mlb_or_agency_person(name):
+                return "AGENCY"
+            return name.upper()
+
+        def _band_label(fm: str, tm: str) -> str:
+            return f"{fm}+" if str(tm).strip() in ("", "0") else f"{fm}-{tm}"
+
+        def _band_sort(key) -> int:
+            try:
+                return int(float(key[0]))
+            except (TypeError, ValueError):
+                return 0
+
+        for _, pol_rows in df_out.groupby(["_pol_clean", "_prod_clean"], sort=False):
+            bands: Dict[Tuple[str, str], dict] = {}
+            for idx in pol_rows.index:
+                band = bands.setdefault(
+                    (str(pol_rows.at[idx, "_fm_clean"]), str(pol_rows.at[idx, "_tm_clean"])),
+                    {"idx": [], "people": set()},
+                )
+                band["idx"].append(idx)
+                person = _slab_person(idx)
+                if person:
+                    band["people"].add(person)
+            if len(bands) < 2:
+                continue
+            everyone = set().union(*(b["people"] for b in bands.values()))
+            ordered = sorted(bands, key=_band_sort)
+            for key in ordered:
+                band = bands[key]
+                missing = sorted(everyone - band["people"])
+                if not missing or validation_statuses[band["idx"][0]] != "VALID":
+                    continue
+                parts = []
+                for person in missing:
+                    shown = "Agency" if person == "AGENCY" else person.title()
+                    in_bands = [_band_label(*k) for k in ordered if person in bands[k]["people"]]
+                    parts.append(f"{shown} is in months {', '.join(in_bands)}")
+                reason = (
+                    f"{'; '.join(parts)} but not in months {_band_label(*key)}. Every slab of a policy "
+                    f"must have the same people, so this slab is dropped."
+                )
+                for idx in band["idx"]:
+                    validation_statuses[idx] = "INCONSISTENT_SLAB_PEOPLE"
+                    expected_values[idx] = "Same people in every slab"
+                    variances[idx] = float(len(missing))
+                    error_reasons[idx] = reason
+                valid_count -= len(band["idx"])
+                slab_people_failed += len(band["idx"])
+
     df_out["Normalized_Product_Name"] = normalized_product_names
     df_out["Stage1_Status"] = validation_statuses
     df_out["Stage1_Expected_Commission"] = expected_values
@@ -2036,6 +2103,7 @@ def stage1_pre_validate_dataset(
         "value_mismatches": mismatch_val_count,
         "unmatched_products": unmatched_prod_count,
         "unmatched_month_ranges": unmatched_month_count,
+        "inconsistent_slab_people": slab_people_failed,
     }
 
     return df_stage1_valid, df_stage1_invalid, df_stage1_zero, summary
@@ -2056,6 +2124,15 @@ class DatabaseManager:
         self.dbname = dbname or os.getenv("DB_NAME", "pieq_db")
         self.conn = None
         self.user_display_by_uuid = {}
+        # {searched file number: [statement-record policy check failures]} (see
+        # fetch_policies_via_statement_records); those policies are not updated.
+        self.statement_policy_issues: Dict[str, List[dict]] = {}
+        # Every commission_statement_records row the lookup returned (passed or failed the
+        # policy check), used for the statement policy number / duplicates report.
+        self.statement_lookup_rows: List[dict] = []
+        # Set by stage2_db_verify_dataset: path and counts of that report.
+        self.csr_duplicate_report_path: str = ""
+        self.csr_duplicate_counts: Dict[str, int] = {}
 
     def connect(self) -> bool:
         if not DB_DRIVER_AVAILABLE:
@@ -2142,28 +2219,264 @@ class DatabaseManager:
             print(f"⚠️ Error querying products for '{product_name}': {e}")
         return None
 
-    @functools.lru_cache(maxsize=16384)
-    def get_policy_uuid(self, agency_id: int, policy_number: str, product_uuid: str) -> Optional[str]:
-        """Queries policies table: SELECT * FROM policies WHERE agency_id = %s AND number = %s AND product_id::text = %s"""
+    def fetch_policies_via_statement_records(
+        self, agency_id: int, policy_numbers: List[str], chunk_size: int = 200
+    ) -> List[dict]:
+        """The only way policies are looked up by number (the policies table is never
+        searched by number, and its uuid is never taken from it directly).
+
+        Each searched number is matched with LIKE (contains) against
+        commission_statement_records.policy_number (csr.file_uuid = commission_statements.uuid).
+        The policy uuid is taken from csr.policy_uuid, then checked against the policies table:
+            policies.uuid       = csr.policy_uuid
+            policies.carrier_id = cs.carrier_uuid
+        - csr.policy_uuid empty                 -> not used (the policy counts as not found)
+        - uuid not in policies / carrier differs -> not used; recorded in
+          self.statement_policy_issues[search_number] (reported in the md file, no update)
+        Returns one row per (search_number, policy) that passed the check, with
+        product_uuid, product_name, policy_uuid, policy_number (ICM number),
+        writing_agent_user_id, pay_to_agent_user_id. Read-only (SELECT).
+        Numbers shorter than 6 characters are skipped (a contains match would hit too much).
+        """
+        if not hasattr(self, "statement_policy_issues"):
+            self.statement_policy_issues = {}
+        if not hasattr(self, "statement_lookup_rows"):
+            self.statement_lookup_rows = []
         if not self.conn:
-            return None
+            return []
+        pols = sorted({str(p).strip() for p in (policy_numbers or []) if len(str(p).strip()) >= 6})
+        if not pols:
+            return []
+
+        def _like_pattern(value: str) -> str:
+            esc = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            return f"%{esc}%"
+
+        query = """
+            SELECT DISTINCT
+                f.search_number,
+                csr.policy_number AS statement_policy_number,
+                csr.policy_uuid::text AS statement_policy_uuid,
+                cs.carrier_uuid::text AS statement_carrier_uuid,
+                pol.uuid::text AS checked_policy_uuid,
+                pol.carrier_id::text AS policy_carrier_id,
+                p.uuid AS product_uuid,
+                p.name AS product_name,
+                pol.number AS policy_number,
+                pol.writing_agent_user_id,
+                pol.pay_to_agent_user_id,
+                pol.created_at AS policy_created_at,
+                pol.created_by::text AS policy_created_by,
+                TRIM(CONCAT(COALESCE(c_pol.first_name, ''), ' ', COALESCE(c_pol.last_name, ''))) AS policy_created_by_name
+            FROM unnest(%s::text[], %s::text[]) AS f(search_number, pattern)
+            JOIN commission_statement_records csr
+              ON csr.agency_id = %s
+             AND csr.policy_number LIKE f.pattern
+            JOIN commission_statements cs
+              ON cs.uuid = csr.file_uuid
+             AND cs.agency_id = %s
+            LEFT JOIN policies pol
+              ON pol.agency_id = %s
+             AND pol.uuid = csr.policy_uuid
+            LEFT JOIN products p
+              ON p.agency_id = pol.agency_id
+             AND p.uuid = pol.product_id
+            LEFT JOIN contacts c_pol
+              ON c_pol.relationship_id = pol.created_by
+             AND c_pol.agency_id = pol.agency_id
+            WHERE csr.policy_uuid IS NOT NULL;
+        """
+        def _sql_like_batches():
+            """Fallback: one LIKE '%x%' join per chunk (slow: the leading % cannot use an index)."""
+            for i in range(0, len(pols), chunk_size):
+                chunk = pols[i : i + chunk_size]
+                try:
+                    with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+                        cur.execute(query, (chunk, [_like_pattern(p) for p in chunk], agency_id, agency_id, agency_id))
+                        yield [dict(r) for r in cur.fetchall()]
+                except Exception as e:
+                    print(f"⚠️ Warning: commission statement policy lookup failed: {e}", flush=True)
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+
+        # Fast path: same rows as the LIKE query, but the contains-match runs in memory.
         try:
-            with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
-                query = """
-                    SELECT * FROM policies 
-                    WHERE agency_id = %s 
-                      AND number = %s 
-                      AND product_id::text = %s
-                    LIMIT 1;
-                """
-                cur.execute(query, (agency_id, policy_number, str(product_uuid)))
-                row = cur.fetchone()
-                if row:
-                    val = row.get("uuid") or row.get("id")
-                    return str(val) if val is not None else None
+            fetched_batches = [self._statement_matches_in_memory(agency_id, pols)]
         except Exception as e:
-            print(f"⚠️ Error querying policies for number '{policy_number}': {e}")
-        return None
+            print(f"⚠️ In-memory statement lookup failed ({e}); falling back to SQL LIKE lookup.", flush=True)
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            fetched_batches = _sql_like_batches()
+
+        rows: List[dict] = []
+        seen_ok: Set[Tuple[str, str]] = set()
+        for fetched in fetched_batches:
+            for r in fetched:
+                search = str(r.get("search_number") or "")
+                csr_uuid = str(r.get("statement_policy_uuid") or "").strip()
+                pol_uuid = str(r.get("checked_policy_uuid") or "").strip()
+                st_carrier = str(r.get("statement_carrier_uuid") or "").strip()
+                pol_carrier = str(r.get("policy_carrier_id") or "").strip()
+                problem = ""
+                if not pol_uuid:
+                    problem = "policy_uuid from the commission statement record is not in the policies table"
+                elif not st_carrier or st_carrier.lower() != pol_carrier.lower():
+                    problem = (f"carrier differs: statement carrier_uuid {st_carrier or '(empty)'}, "
+                               f"policy carrier_id {pol_carrier or '(empty)'}")
+                self.statement_lookup_rows.append({
+                    "search_number": search,
+                    "statement_policy_number": str(r.get("statement_policy_number") or "").strip(),
+                    "policy_uuid": csr_uuid,
+                    "icm_policy_number": str(r.get("policy_number") or "").strip(),
+                    "product_name": r.get("product_name") or "",
+                    "policy_created_at": r.get("policy_created_at"),
+                    "policy_created_by": " ".join(str(r.get("policy_created_by_name") or "").split())
+                    or str(r.get("policy_created_by") or "").strip(),
+                    "check": problem or "OK",
+                })
+                if problem:
+                    issue = {
+                        "statement_policy_number": str(r.get("statement_policy_number") or ""),
+                        "policy_uuid": csr_uuid,
+                        "statement_carrier_uuid": st_carrier,
+                        "policy_carrier_id": pol_carrier,
+                        "problem": problem,
+                    }
+                    bucket = self.statement_policy_issues.setdefault(search, [])
+                    if issue not in bucket:
+                        bucket.append(issue)
+                    continue
+                if (search, csr_uuid) in seen_ok:
+                    continue
+                seen_ok.add((search, csr_uuid))
+                rows.append({
+                    "search_number": search,
+                    "statement_policy_number": str(r.get("statement_policy_number") or "").strip(),
+                    "product_uuid": r.get("product_uuid"),
+                    "product_name": r.get("product_name") or "",
+                    "policy_uuid": csr_uuid,
+                    "policy_number": r.get("policy_number") or r.get("statement_policy_number"),
+                    "writing_agent_user_id": r.get("writing_agent_user_id"),
+                    "pay_to_agent_user_id": r.get("pay_to_agent_user_id"),
+                    "policy_created_at": r.get("policy_created_at"),
+                    "policy_created_by": r.get("policy_created_by"),
+                    "policy_created_by_name": r.get("policy_created_by_name") or "",
+                })
+        return rows
+
+    def _statement_matches_in_memory(self, agency_id: int, pols: List[str], uuid_chunk: int = 5000) -> List[dict]:
+        """Returns the same rows as the LIKE query in fetch_policies_via_statement_records,
+        without running one LIKE '%x%' scan per searched number:
+        1) one query for the agency's distinct (statement number, policy_uuid, carrier) rows,
+        2) contains-match in memory (every substring of each statement number whose length
+           equals a searched number's length is checked against the searched set; case-sensitive like LIKE),
+        3) policies / products / creator contact for the matched uuids (= ANY, chunked).
+        """
+        wanted = set(pols)
+        lengths = sorted({len(p) for p in wanted})
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT
+                    csr.policy_number,
+                    csr.policy_uuid::text,
+                    cs.carrier_uuid::text
+                FROM commission_statement_records csr
+                JOIN commission_statements cs
+                  ON cs.uuid = csr.file_uuid
+                 AND cs.agency_id = %s
+                WHERE csr.agency_id = %s
+                  AND csr.policy_uuid IS NOT NULL
+                  AND csr.policy_number IS NOT NULL;
+                """,
+                (agency_id, agency_id),
+            )
+            csr_rows = cur.fetchall()
+
+        by_number: Dict[str, List[Tuple[str, Optional[str]]]] = {}
+        for num, csr_uuid, carrier in csr_rows:
+            by_number.setdefault(num, []).append((csr_uuid, carrier))
+
+        # (search_number, statement number, csr policy_uuid, statement carrier)
+        hits: List[Tuple[str, str, str, Optional[str]]] = []
+        for num, refs in by_number.items():
+            n = len(num)
+            found: Set[str] = set()
+            for L in lengths:
+                if L > n:
+                    break
+                for start in range(n - L + 1):
+                    sub = num[start : start + L]
+                    if sub in wanted:
+                        found.add(sub)
+            for search in found:
+                for csr_uuid, carrier in refs:
+                    hits.append((search, num, csr_uuid, carrier))
+
+        pol_select = """
+            SELECT
+                pol.uuid::text AS checked_policy_uuid,
+                pol.carrier_id::text AS policy_carrier_id,
+                p.uuid AS product_uuid,
+                p.name AS product_name,
+                pol.number AS policy_number,
+                pol.writing_agent_user_id,
+                pol.pay_to_agent_user_id,
+                pol.created_at AS policy_created_at,
+                pol.created_by::text AS policy_created_by,
+                TRIM(CONCAT(COALESCE(c_pol.first_name, ''), ' ', COALESCE(c_pol.last_name, ''))) AS policy_created_by_name
+            FROM policies pol
+            LEFT JOIN products p
+              ON p.agency_id = pol.agency_id
+             AND p.uuid = pol.product_id
+            LEFT JOIN contacts c_pol
+              ON c_pol.relationship_id = pol.created_by
+             AND c_pol.agency_id = pol.agency_id
+            WHERE pol.agency_id = %s
+              AND pol.uuid = ANY(%s::uuid[]);
+        """
+        uuids = sorted({h[2] for h in hits})
+        pol_map: Dict[str, List[dict]] = {}
+        with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
+            for i in range(0, len(uuids), uuid_chunk):
+                cur.execute(pol_select, (agency_id, uuids[i : i + uuid_chunk]))
+                for r in cur.fetchall():
+                    pol_map.setdefault(str(r["checked_policy_uuid"]), []).append(dict(r))
+
+        # LEFT JOIN policies: a csr uuid missing from policies still yields one row with NULLs.
+        no_policy = {
+            "checked_policy_uuid": None,
+            "policy_carrier_id": None,
+            "product_uuid": None,
+            "product_name": None,
+            "policy_number": None,
+            "writing_agent_user_id": None,
+            "pay_to_agent_user_id": None,
+            "policy_created_at": None,
+            "policy_created_by": None,
+            "policy_created_by_name": "",
+        }
+        fetched: List[dict] = []
+        seen: Set[tuple] = set()  # SELECT DISTINCT
+        for search, num, csr_uuid, carrier in hits:
+            for pr in pol_map.get(csr_uuid) or [no_policy]:
+                row = {
+                    "search_number": search,
+                    "statement_policy_number": num,
+                    "statement_policy_uuid": csr_uuid,
+                    "statement_carrier_uuid": carrier,
+                    **pr,
+                }
+                key = tuple(str(v) for v in row.values())
+                if key in seen:
+                    continue
+                seen.add(key)
+                fetched.append(row)
+        return fetched
 
     def get_policy_commission(self, agency_id: int, policy_uuid: str) -> List[dict]:
         """Fetch policy_commission rows with created/updated audit + contact display names."""
@@ -2332,50 +2645,29 @@ class DatabaseManager:
 
     def fetch_all_agency_commission_rules(self, agency_id: int, policy_numbers: Optional[List[str]] = None) -> Dict[Union[str, Tuple[str, str]], List[dict]]:
         """
-        Executes two fast, indexed SQL queries to pre-fetch:
-        1) Products & policies for the specified policy numbers (or entire agency).
-        2) Matching policy_commission rules.
-        Merges them in memory to eliminate Cartesian join bloat and complete in sub-second time.
+        Pre-fetch for the given file policy numbers:
+        1) Policies + products, found only through commission_statement_records (LIKE match,
+           same carrier). The policies table is never searched by number directly.
+        2) policy_commission rules for those policy uuids.
+        Returns {search_number: rows} and {(search_number, product name): rows}; a search
+        number may point at more than one policy (callers narrow by product).
         """
         if not self.conn:
             return {}
         result_map = {}
         try:
-            clean_pols = [str(p).strip() for p in policy_numbers if str(p).strip()] if policy_numbers else []
+            clean_pols = sorted({str(p).strip() for p in policy_numbers if str(p).strip()}) if policy_numbers else []
+            if not clean_pols:
+                # No numbers to search: the policies table is never scanned directly.
+                return {}
+            # Query 1: policies are found ONLY through commission_statement_records
+            # (see fetch_policies_via_statement_records). Each row carries search_number =
+            # the file number that matched; the result map is keyed by that number.
+            policy_rows = self.fetch_policies_via_statement_records(agency_id, clean_pols)
+            policy_uuids = sorted({str(r["policy_uuid"]) for r in policy_rows if r.get("policy_uuid")})
+            if not policy_uuids:
+                return {}
             with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
-                # Query 1: Fetch policies + product details for the agency
-                if clean_pols:
-                    query_policies = """
-                        SELECT 
-                            p.uuid AS product_uuid,
-                            p.name AS product_name,
-                            pol.uuid AS policy_uuid,
-                            pol.number AS policy_number,
-                            pol.writing_agent_user_id,
-                            pol.pay_to_agent_user_id
-                        FROM products p
-                        JOIN policies pol ON (pol.agency_id = p.agency_id AND pol.product_id = p.uuid)
-                        WHERE p.agency_id = %s
-                          AND pol.agency_id = %s
-                          AND pol.number = ANY(%s);
-                    """
-                    cur.execute(query_policies, (agency_id, agency_id, clean_pols))
-                else:
-                    query_policies = """
-                        SELECT 
-                            p.uuid AS product_uuid,
-                            p.name AS product_name,
-                            pol.uuid AS policy_uuid,
-                            pol.number AS policy_number,
-                            pol.writing_agent_user_id,
-                            pol.pay_to_agent_user_id
-                        FROM products p
-                        JOIN policies pol ON (pol.agency_id = p.agency_id AND pol.product_id = p.uuid)
-                        WHERE p.agency_id = %s
-                          AND pol.agency_id = %s;
-                    """
-                    cur.execute(query_policies, (agency_id, agency_id))
-                policy_rows = cur.fetchall()
 
                 # Query 2: Fetch policy_commission records for the matching policies
                 # Include audit timestamps + creator/updater display names via contacts.relationship_id
@@ -2407,19 +2699,11 @@ class DatabaseManager:
                             ON c_updated.relationship_id = pc.updated_by
                            AND c_updated.agency_id = pc.agency_id
                 """
-                if clean_pols:
-                    query_commissions = _comm_select + """
-                        WHERE pc.agency_id = %s
-                          AND pc.policy_uuid IN (
-                              SELECT uuid FROM policies WHERE agency_id = %s AND number = ANY(%s)
-                          );
-                    """
-                    cur.execute(query_commissions, (agency_id, agency_id, clean_pols))
-                else:
-                    query_commissions = _comm_select + """
-                        WHERE pc.agency_id = %s;
-                    """
-                    cur.execute(query_commissions, (agency_id,))
+                query_commissions = _comm_select + """
+                    WHERE pc.agency_id = %s
+                      AND pc.policy_uuid = ANY(%s::uuid[]);
+                """
+                cur.execute(query_commissions, (agency_id, policy_uuids))
                 commission_rows = cur.fetchall()
 
                 # Group commission records by policy_uuid
@@ -2433,7 +2717,8 @@ class DatabaseManager:
 
                 # Combine policies with matching commission records
                 for p in policy_rows:
-                    p_num = str(p["policy_number"]).strip()
+                    # Keyed by the searched (file) number; rec["policy_number"] keeps the ICM number.
+                    p_num = str(p["search_number"]).strip()
                     p_name = " ".join(str(p["product_name"]).lower().split())
                     pol_uuid = str(p["policy_uuid"]).strip()
 
@@ -2486,99 +2771,13 @@ class DatabaseManager:
     def batch_fetch_policy_commission_rules(
         self, agency_id: int, exact_pols: List[str], similar_prefixes: List[str]
     ) -> Dict[Union[str, Tuple[str, str]], List[dict]]:
-        """
-        Executes a single Partition-First SQL Batch JOIN Query for a chunk of policy numbers.
-        Returns dict mapping (policy_number, clean_product_name) -> List of joined DB record dicts.
-        """
-        if not self.conn or (not exact_pols and not similar_prefixes):
+        """Same as fetch_all_agency_commission_rules: policies are found only through
+        commission_statement_records (LIKE match, same carrier). similar_prefixes is no
+        longer used (the policies table is not searched by number or prefix)."""
+        clean_exact = [str(p).strip() for p in (exact_pols or []) if str(p).strip()]
+        if not self.conn or not clean_exact:
             return {}
-
-        clean_exact = [str(p).strip() for p in exact_pols if str(p).strip()]
-        clean_similar = [str(p).strip() for p in similar_prefixes if str(p).strip()]
-        
-        if not clean_exact and not clean_similar:
-            return {}
-
-        try:
-            with self.conn.cursor(cursor_factory=RealDictCursor) as cur:
-                query_conditions = []
-                params = [agency_id, agency_id]
-                
-                if clean_exact:
-                    placeholders = ", ".join(["%s"] * len(clean_exact))
-                    query_conditions.append(f"pol.number IN ({placeholders})")
-                    params.extend(clean_exact)
-                    
-                if clean_similar:
-                    like_clauses = " OR ".join(["pol.number LIKE %s"] * len(clean_similar))
-                    query_conditions.append(f"({like_clauses})")
-                    params.extend([f"{p}%" for p in clean_similar])
-                    
-                where_clause = " OR ".join(query_conditions)
-                
-                query = f"""
-                    SELECT
-                        p.uuid AS product_uuid,
-                        p.name AS product_name,
-                        pol.uuid AS policy_uuid,
-                        pol.number AS policy_number,
-                        pol.writing_agent_user_id,
-                        pol.pay_to_agent_user_id,
-                        pc.uuid AS commission_uuid,
-                        pc.rule_name,
-                        pc.version,
-                        pc.commission_type,
-                        pc.payment_frequency,
-                        pc.month_from,
-                        pc.month_to,
-                        pc.payout_method,
-                        pc.fee_amount,
-                        pc.premium_amount,
-                        pc.commission_split,
-                        pc.created_at,
-                        pc.updated_at,
-                        pc.created_by,
-                        pc.updated_by,
-                        TRIM(CONCAT(COALESCE(c_created.first_name, ''), ' ', COALESCE(c_created.last_name, ''))) AS created_by_name,
-                        TRIM(CONCAT(COALESCE(c_updated.first_name, ''), ' ', COALESCE(c_updated.last_name, ''))) AS updated_by_name
-                    FROM products p
-                    JOIN policies pol ON (pol.agency_id = p.agency_id AND pol.product_id::text = p.uuid::text)
-                    LEFT JOIN policy_commission pc ON (pc.agency_id = p.agency_id AND pc.policy_uuid::text = pol.uuid::text)
-                    LEFT JOIN contacts c_created
-                        ON c_created.relationship_id = pc.created_by
-                       AND c_created.agency_id = pc.agency_id
-                    LEFT JOIN contacts c_updated
-                        ON c_updated.relationship_id = pc.updated_by
-                       AND c_updated.agency_id = pc.agency_id
-                    WHERE p.agency_id = %s
-                      AND pol.agency_id = %s
-                      AND ({where_clause});
-                """
-                cur.execute(query, params)
-                rows = cur.fetchall()
-
-                result_map = {}
-                for r in rows:
-                    p_num = str(r["policy_number"]).strip()
-                    p_name = " ".join(str(r["product_name"]).lower().split())
-                    rec_dict = dict(r)
-
-                    # 1. Composite key index for exact product-policy pair matching
-                    comp_key = (p_num, p_name)
-                    if comp_key not in result_map:
-                        result_map[comp_key] = []
-                    result_map[comp_key].append(rec_dict)
-
-                    # 2. Simple policy number index for fallback matching
-                    if p_num not in result_map:
-                        result_map[p_num] = []
-                    result_map[p_num].append(rec_dict)
-
-                return result_map
-
-        except Exception as e:
-            print(f"⚠️ Error executing batch policy JOIN query: {e}")
-            return {}
+        return self.fetch_all_agency_commission_rules(agency_id, policy_numbers=clean_exact)
 
 
 def normalize_level(level_val: str) -> str:
@@ -2787,12 +2986,13 @@ def build_unmatched_issue_summary(
     tolerance: float = 0.02,
     fee_file: Optional[float] = None,
     fee_db: Optional[float] = None,
-) -> Tuple[str, str, str]:
+) -> Tuple[str, str, str, str]:
     """
     Build unmatched report helpers:
       Difference      → 0.5|0.12
       Issue_Party     → Agent | Agency
       Affected_Person → Jason | MLB
+      Affected_Amounts → Jason (Agent): file 0.5 / DB 0.38 | MLB (Agency): file 0.12 / DB 0
     """
     file_list = file_splits if isinstance(file_splits, list) else []
     db_list = db_splits if isinstance(db_splits, list) else []
@@ -2843,6 +3043,7 @@ def build_unmatched_issue_summary(
     diff_parts: List[str] = []
     party_parts: List[str] = []
     person_parts: List[str] = []
+    amount_parts: List[str] = []
 
     for f_idx, f_split in enumerate(file_list):
         role_key = _role_key_of(f_split)
@@ -2861,6 +3062,9 @@ def build_unmatched_issue_summary(
                 diff_parts.append(_format_difference_value(file_val))
                 party_parts.append(party)
                 person_parts.append(person or party)
+                amount_parts.append(
+                    f"{person or party} ({party}): file {_format_difference_value(file_val)} / DB not in DB"
+                )
             continue
         db_val = float(db_s.get("commission_value") or 0.0)
         gap = abs(file_val - db_val)
@@ -2868,6 +3072,9 @@ def build_unmatched_issue_summary(
             diff_parts.append(_format_difference_value(gap))
             party_parts.append(party)
             person_parts.append(person or party)
+            amount_parts.append(
+                f"{person or party} ({party}): file {_format_difference_value(file_val)} / DB {_format_difference_value(db_val)}"
+            )
 
     if fee_file is not None and fee_db is not None:
         try:
@@ -2876,6 +3083,9 @@ def build_unmatched_issue_summary(
             fee_gap = 0.0
         if fee_gap > tolerance:
             fee_txt = _format_difference_value(fee_gap)
+            amount_parts.append(
+                f"MLB (Agency fee): file {_format_difference_value(float(fee_file))} / DB {_format_difference_value(float(fee_db))}"
+            )
             if "Agency" not in party_parts:
                 diff_parts.append(fee_txt)
                 party_parts.append("Agency")
@@ -2886,11 +3096,12 @@ def build_unmatched_issue_summary(
                 person_parts.append("MLB")
 
     if not diff_parts:
-        return "", "", ""
+        return "", "", "", ""
     return (
         "|".join(diff_parts),
         " | ".join(party_parts),
         " | ".join(person_parts),
+        " | ".join(amount_parts),
     )
 
 
@@ -2983,6 +3194,7 @@ def stage2_db_verify_dataset(
     dry_run: bool = False,
     chunk_size: int = 2000,
     tolerance: float = 0.02,
+    report_dir: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, list, list, list, list]:
     """
     Stage 2: Database Verification for Stage-1 Valid Records.
@@ -3021,6 +3233,25 @@ def stage2_db_verify_dataset(
     differences = [""] * len(df_out)
     issue_parties = [""] * len(df_out)
     affected_persons = [""] * len(df_out)
+    affected_amounts = [""] * len(df_out)
+    policy_created_ats = [""] * len(df_out)
+    policy_created_bys = [""] * len(df_out)
+    icm_product_names = [""] * len(df_out)
+
+    def _set_policy_audit(row_indices, records: Optional[list]):
+        """policies.created_at / created_by (contact name, else uuid) and ICM product name of the resolved policy."""
+        icm_prod = next((str(r.get("product_name") or "").strip() for r in (records or []) if isinstance(r, dict) and r.get("product_name")), "")
+        for i in row_indices:
+            icm_product_names[i] = icm_prod
+        rec = next((r for r in (records or []) if isinstance(r, dict) and (r.get("policy_created_at") or r.get("policy_created_by"))), None)
+        if not rec:
+            return
+        ca = rec.get("policy_created_at")
+        ca_s = "" if ca is None or (isinstance(ca, float) and pd.isna(ca)) else str(ca).strip()
+        cb_s = " ".join(str(rec.get("policy_created_by_name") or "").split()) or str(rec.get("policy_created_by") or "").strip()
+        for i in row_indices:
+            policy_created_ats[i] = ca_s
+            policy_created_bys[i] = cb_s
 
     def _set_audit(row_idx: int, db_rec: Optional[dict]):
         ca, ua, cb, ub = format_commission_audit_fields(db_rec)
@@ -3036,7 +3267,7 @@ def stage2_db_verify_dataset(
         fee_file: Optional[float] = None,
         fee_db: Optional[float] = None,
     ):
-        diff_s, party_s, person_s = build_unmatched_issue_summary(
+        diff_s, party_s, person_s, amounts_s = build_unmatched_issue_summary(
             file_splits,
             db_splits,
             tolerance=tolerance,
@@ -3046,6 +3277,7 @@ def stage2_db_verify_dataset(
         differences[row_idx] = diff_s
         issue_parties[row_idx] = party_s
         affected_persons[row_idx] = person_s
+        affected_amounts[row_idx] = amounts_s
 
     matched_count = 0
     slabs_inside_deleted = 0
@@ -3068,24 +3300,41 @@ def stage2_db_verify_dataset(
 
     # Extract unique policy numbers for batch SQL chunking
     unique_exact_policy_numbers = []
-    unique_similar_prefixes = []
-    
+    _seen_numbers: Set[str] = set()  # O(1) membership; list keeps order
+    # {file policy number: [file number, suffix candidates...]} for the statement number report
+    search_keys_by_number: Dict[str, List[str]] = {}
+    # {file policy number: File Product / Effective Date / File rows} for the statement number report
+    file_details_by_number: Dict[str, dict] = {}
+    _eff_col_s2 = _find_col(df_out, OCT_SPLIT_EFFECTIVE_COLS)
+    _detail_prod_col = prod_col_raw_s2 or prod_col
+
     for _, group in group_items:
         if pol_col:
             seq_1_row = group.loc[group.index[0]]
             pol = str(seq_1_row[pol_col]).strip()
+            _d = file_details_by_number.setdefault(pol, {"_products": [], "_eff": [], "File rows": 0})
+            _d["File rows"] += len(group)
+            if _detail_prod_col:
+                for _v in group[_detail_prod_col].dropna().astype(str).str.strip():
+                    if _v and _v not in _d["_products"]:
+                        _d["_products"].append(_v)
+            if _eff_col_s2:
+                for _v in group[_eff_col_s2].dropna().astype(str).str.strip():
+                    if _v and _v not in _d["_eff"]:
+                        _d["_eff"].append(_v)
             is_mapped = bool(seq_1_row.get("_is_mapped", False)) if "_is_mapped" in group.columns else False
+            search_keys_by_number.setdefault(
+                pol, [pol] + ([] if is_mapped else policy_suffix_candidates(pol))
+            )
             
-            if pol not in unique_exact_policy_numbers:
+            if pol not in _seen_numbers:
+                _seen_numbers.add(pol)
                 unique_exact_policy_numbers.append(pol)
             if not is_mapped:
                 for candidate in policy_suffix_candidates(pol):
-                    if candidate not in unique_exact_policy_numbers:
+                    if candidate not in _seen_numbers:
+                        _seen_numbers.add(candidate)
                         unique_exact_policy_numbers.append(candidate)
-            if not is_mapped and len(pol) > 11:
-                prefix = pol[:11]
-                if prefix not in unique_similar_prefixes:
-                    unique_similar_prefixes.append(prefix)
 
     # Pre-fetch all user UUIDs mapping for agency
     db_user_map = db_mgr.fetch_all_users_map(agency_id) if not dry_run and db_mgr.conn else {}
@@ -3159,25 +3408,55 @@ def stage2_db_verify_dataset(
         # Sheet hierarchy wins so commission POST is not blocked by a stale DB writing agent
         return file_name or db_name
 
-    # Pre-fetch ALL products, policies, and policy_commission rules in 1 single bulk SQL query
+    # Pre-fetch policies (found only through commission_statement_records, LIKE match on the
+    # file number and its suffix candidates, same carrier) and their policy_commission rules.
+    # The policies table is not searched by number directly.
     chunk_db_map = {}
-    prefix_db_map = {}
     if not dry_run and db_mgr.conn:
-        print(f" ⚡ Pre-fetching agency policies & commission rules for {len(unique_exact_policy_numbers):,} policies in bulk...")
+        print(f" ⚡ Looking up {len(unique_exact_policy_numbers):,} policy number(s) in commission statement records...")
         chunk_db_map = db_mgr.fetch_all_agency_commission_rules(agency_id, policy_numbers=unique_exact_policy_numbers)
         print(f"    ✅ Bulk loaded {len(chunk_db_map):,} policy/product indexes into RAM.")
-        
-        # Pre-index 11-char policy prefixes to eliminate O(N) linear set scans inside verification loop
-        for k in chunk_db_map.keys():
-            if isinstance(k, str) and len(k) >= 11:
-                pref = k[:11]
-                if pref not in prefix_db_map:
-                    prefix_db_map[pref] = set()
-                prefix_db_map[pref].add(k)
+
+        # Statement policy numbers and their prefix / suffix duplicates, before any compare.
+        try:
+            _csr_report, _csr_counts = build_csr_duplicate_report(
+                getattr(db_mgr, "statement_lookup_rows", []) or [],
+                list(search_keys_by_number),
+                search_keys_by_number,
+                file_details={
+                    num: {
+                        "File Product": "; ".join(d["_products"]),
+                        "Effective Date": "; ".join(d["_eff"]),
+                        "File rows": d["File rows"],
+                    }
+                    for num, d in file_details_by_number.items()
+                },
+            )
+            print("\n----------------------------------------------------------")
+            print("COMMISSION STATEMENT POLICY NUMBERS (before Stage 2)")
+            print("----------------------------------------------------------")
+            for _label, _n in _csr_counts.items():
+                print(f"   {_label:<58} - {_n:,} {'policy' if _n == 1 else 'policies'}")
+            _err_df = _csr_report.get(CSR_ERRORS_SHEET)
+            _n_err = int(_err_df["Policy No (file)"].nunique()) if _err_df is not None and not _err_df.empty else 0
+            print(f"   {'Statement record check failed (see ' + CSR_ERRORS_SHEET + ')':<58} - {_n_err:,} {'policy' if _n_err == 1 else 'policies'}")
+            _diff_df = _csr_report.get("Different policy")
+            if _diff_df is not None and not _diff_df.empty:
+                _dups = _diff_df[_diff_df["Same policy as exact number"] == "No - different policy"]
+                for _num, _g in list(_dups.groupby("Policy No (file)", sort=False))[:10]:
+                    _others = ", ".join(
+                        f"{r['Statement Policy Number']} ({r['Match']})" for _, r in _g.iterrows()
+                    )
+                    print(f"   • {_num}: also {_others} on another policy")
+            db_mgr.csr_duplicate_counts = _csr_counts
+            if report_dir:
+                db_mgr.csr_duplicate_report_path = write_csr_duplicate_excel(_csr_report, _csr_counts, report_dir)
+                print(f" 📁 Statement policy numbers: {db_mgr.csr_duplicate_report_path}")
+            print("----------------------------------------------------------\n")
+        except Exception as e:
+            print(f"⚠️ Failed to build the statement policy number report: {e}")
 
     not_found_products = set()
-    not_found_policies = set()
-    not_found_commissions = set()
 
     for group_idx, (_, group) in enumerate(group_items, start=1):
         indices = group.index.tolist()
@@ -3216,78 +3495,82 @@ def stage2_db_verify_dataset(
             _norm_prod_tb = str(seq_1_row.get("Normalized_Product_Name", "") or "").strip()
             _file_prod_tb = str(seq_1_row.get(prod_col_raw_s2, "") or "").strip() if prod_col_raw_s2 else prod_name
 
-            db_records = lookup_policy_db_records(chunk_db_map, pol_number, clean_prod_name)
-            if not db_records and not is_mapped:
-                for candidate in policy_suffix_candidates(pol_number):
-                    candidate_rows = chunk_db_map.get(candidate) or []
-                    if not isinstance(candidate_rows, list):
-                        candidate_rows = []
-                    distinct_uuids = {
-                        str(r.get("policy_uuid") or "").strip()
-                        for r in candidate_rows
-                        if isinstance(r, dict)
-                    }
-                    distinct_uuids.discard("")
-                    if len(distinct_uuids) > 1:
-                        picked, pick_reason = pick_policy_by_product(candidate_rows, _norm_prod_tb, _file_prod_tb)
-                        if picked:
-                            db_records = picked
-                            break
-                        is_ambiguous = True
-                        ambiguous_reason = (
-                            f"Policy number '{pol_number}' matched {len(distinct_uuids)} policies "
-                            f"after removing the suffix ('{candidate}'); {pick_reason}. Not updated."
-                        )
-                        db_records = []
-                        break
-                    if len(distinct_uuids) == 1:
-                        db_records = lookup_policy_db_records(chunk_db_map, candidate, clean_prod_name)
-                        break
+            # Policy rows come only from commission_statement_records (LIKE match, same carrier).
+            # The file number is tried first, then its suffix candidates. A key that points at
+            # several policies is narrowed by product; if that still leaves several, ambiguous.
+            def _rows_for(key: str) -> list:
+                rows_k = chunk_db_map.get(key) or []
+                return [r for r in rows_k if isinstance(r, dict)] if isinstance(rows_k, list) else []
 
-            if not db_records and not is_ambiguous and not is_mapped and len(pol_number) > 11:
-                prefix = pol_number[:11]
-                matched_full_pols = prefix_db_map.get(prefix, set())
+            db_records = []
+            resolved_key = ""
+            search_keys = [pol_number] + ([] if is_mapped else policy_suffix_candidates(pol_number))
+            for key in search_keys:
+                key_rows = _rows_for(key)
+                key_uuids = {str(r.get("policy_uuid") or "").strip() for r in key_rows} - {""}
+                if not key_uuids:
+                    continue
+                if len(key_uuids) == 1:
+                    db_records = lookup_policy_db_records(chunk_db_map, key, clean_prod_name) or key_rows
+                    resolved_key = key
+                    break
+                picked, pick_reason = pick_policy_by_product(key_rows, _norm_prod_tb, _file_prod_tb)
+                if picked:
+                    db_records = picked
+                    resolved_key = key
+                    break
+                is_ambiguous = True
+                icm_nums = sorted({str(r.get("policy_number") or "").strip() for r in key_rows} - {""})
+                via = "" if key == pol_number else f" after removing the suffix ('{key}')"
+                ambiguous_reason = (
+                    f"Policy number '{pol_number}' matched {len(key_uuids)} policies in commission statement "
+                    f"records{via} ({', '.join(icm_nums[:5])}); {pick_reason}. Not updated."
+                )
+                db_records = []
+                break
 
-                if len(matched_full_pols) > 1:
-                    prefix_rows = []
-                    for full_pol in sorted(matched_full_pols):
-                        rows_k = chunk_db_map.get(full_pol) or []
-                        if isinstance(rows_k, list):
-                            prefix_rows.extend(rows_k)
-                    picked, pick_reason = pick_policy_by_product(prefix_rows, _norm_prod_tb, _file_prod_tb)
-                    if picked:
-                        db_records = picked
-                    else:
-                        is_ambiguous = True
-                        ambiguous_reason = (
-                            f"Policy number '{pol_number[:11]}...' matched {len(matched_full_pols)} policies in DB; "
-                            f"{pick_reason}. Not updated."
-                        )
-                        db_records = []
-                elif len(matched_full_pols) == 1:
-                    found_pol = next(iter(matched_full_pols))
-                    db_records = lookup_policy_db_records(chunk_db_map, found_pol, clean_prod_name)
-
-            # Fallback DB Queries if not in chunk map
             found_prod_uuid = db_records[0].get("product_uuid") if db_records else None
             found_pol_uuid = db_records[0].get("policy_uuid") if db_records else None
+
+            # Statement-record check failures (csr.policy_uuid not in policies, or
+            # cs.carrier_uuid != policies.carrier_id): no update, listed in the md file.
+            # Blocks the policy when nothing passed the check, or when the policy that was
+            # found also failed the check on another statement record.
+            check_failed = False
+            check_reason = ""
+            if not is_ambiguous:
+                _issues_map = getattr(db_mgr, "statement_policy_issues", {}) or {}
+                _issue_keys = [resolved_key] if resolved_key else search_keys
+                _issues = next((_issues_map[k] for k in _issue_keys if _issues_map.get(k)), [])
+                _bad_uuids = {i["policy_uuid"] for i in _issues}
+                if _issues and (not db_records or str(found_pol_uuid or "") in _bad_uuids):
+                    _rel = [i for i in _issues if not db_records or i["policy_uuid"] == str(found_pol_uuid)]
+                    check_failed = True
+                    check_reason = (
+                        f"Policy number '{pol_number}': commission statement record check failed - "
+                        + "; ".join(
+                            f"statement policy {i['statement_policy_number']} (policy_uuid {i['policy_uuid']}): {i['problem']}"
+                            for i in _rel[:3]
+                        )
+                        + (f"; and {len(_rel) - 3} more" if len(_rel) > 3 else "")
+                        + ". Not updated."
+                    )
 
             if not found_prod_uuid and prod_name not in not_found_products:
                 found_prod_uuid = db_mgr.get_product_uuid(agency_id, prod_name)
                 if not found_prod_uuid:
                     not_found_products.add(prod_name)
-            if not found_pol_uuid and found_prod_uuid and not is_ambiguous and pol_number not in not_found_policies:
-                lookup_numbers = [pol_number]
-                if not is_mapped:
-                    lookup_numbers.extend(policy_suffix_candidates(pol_number))
-                for lookup_number in lookup_numbers:
-                    found_pol_uuid = db_mgr.get_policy_uuid(agency_id, lookup_number, found_prod_uuid)
-                    if found_pol_uuid:
-                        break
-                if not found_pol_uuid:
-                    not_found_policies.add(pol_number)
 
-            if is_ambiguous:
+            if check_failed:
+                unmatched_count += len(indices)
+                for idx in indices:
+                    obtained_product_uuids[idx] = None
+                    obtained_policy_uuids[idx] = None
+                    stage2_statuses[idx] = "STATEMENT_POLICY_CHECK_FAILED"
+                    unmatched_reasons[idx] = check_reason
+                    db_vals[idx] = "N/A"
+                    file_vals[idx] = "N/A"
+            elif is_ambiguous:
                 ambiguous_count += len(indices)
                 for idx in indices:
                     obtained_product_uuids[idx] = None
@@ -3302,16 +3585,15 @@ def stage2_db_verify_dataset(
                     obtained_product_uuids[idx] = found_prod_uuid
                     obtained_policy_uuids[idx] = found_pol_uuid
                     stage2_statuses[idx] = "NO_POLICY_FOUND_IN_DB"
-                    unmatched_reasons[idx] = f"Policy number '{pol_number}' not found in policies table."
+                    unmatched_reasons[idx] = f"Policy number '{pol_number}' not found: no commission statement record with a policy_uuid matches it."
                     db_vals[idx] = "N/A"
                     file_vals[idx] = "N/A"
             else:
+                _set_policy_audit(indices, db_records)
                 # Obtain all DB commission rules for policy
+                # db_records come from the bulk pre-fetch, which already loaded every
+                # policy_commission row for this policy uuid; no per-policy re-query needed.
                 comm_records = [r for r in db_records if r.get("commission_uuid")]
-                if not comm_records and found_pol_uuid and found_pol_uuid not in not_found_commissions:
-                    comm_records = db_mgr.get_policy_commission(agency_id, found_pol_uuid)
-                    if not comm_records:
-                        not_found_commissions.add(found_pol_uuid)
                 _group_comm_records = comm_records or []
                 _group_pol_uuid = found_pol_uuid
 
@@ -4010,7 +4292,9 @@ def stage2_db_verify_dataset(
                                         "feeAmount": db_fee_val if _is_override_rule else _file_fee_val,
                                         "premiumAmount": float(matched_db_rec.get("premium_amount") or 0.0),
                                         "commissionSplit": merged_splits,
-                                        "_diff_text": diff_text
+                                        "_diff_text": diff_text,
+                                        # The system rule this replaces (for the planned changes report)
+                                        "_db_before": _db_rule_brief(matched_db_rec),
                                     }
                                     split_issues = commission_payload_issues(mismatch_payload)
 
@@ -4063,6 +4347,7 @@ def stage2_db_verify_dataset(
                         "monthTo": _to,
                         "commissionType": rule_effective_type(_rec),
                         "_delete_only": True,
+                        "_db_before": _db_rule_brief(_rec),
                         "_diff_text": (
                             f"   DB slab {_db_months} deleted: it sits inside the file months "
                             f"({_bands_txt}), which replace it"
@@ -4098,6 +4383,10 @@ def stage2_db_verify_dataset(
     df_out["Difference"] = differences
     df_out["Issue_Party"] = issue_parties
     df_out["Affected_Person"] = affected_persons
+    df_out["Affected_Amounts"] = affected_amounts
+    df_out["Policy_Created_At"] = policy_created_ats
+    df_out["Policy_Created_By"] = policy_created_bys
+    df_out["ICM_Product_Name"] = icm_product_names
 
     matched_mask = df_out["Stage2_Status"] == "MATCHED"
     ambiguous_mask = df_out["Stage2_Status"] == "AMBIGUOUS_SIMILAR_MATCH"
@@ -4140,6 +4429,564 @@ def stage2_db_verify_dataset(
         invalid_user_uuid_payloads,
         writing_agent_corrections,
     )
+
+
+# Commission statement policy numbers report (written before Stage 2 compares anything).
+# commission_statement_records.policy_number is the source of truth. Before go-live some
+# policies were created twice, with a prefix or suffix on the number (e.g. 290D6C and
+# 290D6COVR, or 121853203015 and 121853203). The LIKE lookup finds both, so this report
+# lists, per file policy number, the statement number that equals it and every other
+# statement number (the duplicates) with the policy uuid each one points at.
+CSR_DUP_GROUPS = {
+    "Different policy": "Duplicate statement number points at a different policy",
+    "Same policy": "Duplicate statement number points at the same policy",
+    "Only duplicates": "No exact statement number, only duplicates",
+    "Exact only": "Exact statement number only (no duplicates)",
+    "Not in statement records": "Not in commission statement records",
+}
+CSR_DUP_COLS = [
+    "Policy No (file)", "File Product", "Effective Date", "File rows",
+    "Group", "Reason",
+    "Searched number", "Statement Policy Number", "Match",
+    "Policy uuid (statement record)", "Same policy as exact number",
+    "ICM Policy Number", "ICM Product", "Policy created at", "Policy created by",
+    "Policy check",
+]
+CSR_NOT_FOUND_COLS = [
+    "Policy No (file)", "File Product", "Effective Date", "File rows",
+    "Group", "Reason", "Searched numbers",
+]
+CSR_ERRORS_SHEET = "Policy check errors"
+
+
+def _csr_match_type(searched: str, statement_number: str) -> str:
+    """'Exact', or the prefix / suffix the statement number has around the searched number."""
+    a = str(searched or "").strip().upper()
+    b = str(statement_number or "").strip().upper()
+    if a == b:
+        return "Exact"
+    pos = b.find(a) if a else -1
+    if pos < 0:
+        return "Other"
+    pre, suf = b[:pos], b[pos + len(a):]
+    if pre and suf:
+        return f"Prefix '{pre}' + suffix '{suf}'"
+    return f"Prefix '{pre}'" if pre else f"Suffix '{suf}'"
+
+
+def build_csr_duplicate_report(
+    lookup_rows: List[dict],
+    file_numbers: List[str],
+    search_keys_by_number: Dict[str, List[str]],
+    file_details: Optional[Dict[str, dict]] = None,
+) -> Tuple[Dict[str, pd.DataFrame], Dict[str, int]]:
+    """
+    One row per (file policy number, statement policy number, policy uuid), each with a Reason.
+    The file number's own search is used; a suffix-removed search only when the file number
+    found nothing (the same order Stage 2 uses). Each file number gets one group:
+      Different policy  - an exact statement number exists, and another statement number
+                          (prefix / suffix) points at another policy uuid
+      Same policy       - other statement numbers exist, all on the exact number's policy
+      Only duplicates   - no statement number equals the file number
+      Exact only        - only the exact statement number, or found only after removing the
+                          suffix and every statement number points at one policy
+      Not in statement records
+    Rows whose statement check failed (policy uuid not in policies, carrier differs) are also
+    listed in the CSR_ERRORS_SHEET sheet.
+    file_details: {file number: {"File Product", "Effective Date", "File rows"}}.
+    Returns ({sheet key: DataFrame}, {group label: policies}).
+    """
+    file_details = file_details or {}
+    by_search: Dict[str, List[dict]] = {}
+    seen: Set[Tuple[str, str, str]] = set()
+    for r in lookup_rows or []:
+        key = (str(r.get("search_number") or ""), str(r.get("statement_policy_number") or ""), str(r.get("policy_uuid") or ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        by_search.setdefault(key[0], []).append(r)
+
+    def _ts(val) -> str:
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return ""
+        return str(val).strip()
+
+    def _details(num: str) -> dict:
+        d = file_details.get(num) or {}
+        return {
+            "File Product": d.get("File Product", ""),
+            "Effective Date": d.get("Effective Date", ""),
+            "File rows": d.get("File rows", ""),
+        }
+
+    def _row_reason(group: str, num: str, searched: str, sn: str, match: str, same: str,
+                    icm_num: str, uid: str, check: str) -> str:
+        via = f" (found only after removing the suffix: searched '{searched}')" if searched != num else ""
+        if match == "Exact":
+            if group == "Different policy":
+                text = (f"Statement number equals the file number{via}. Another statement number for "
+                        f"'{num}' points at a different policy - check before any update.")
+            elif group == "Same policy":
+                text = f"Statement number equals the file number{via}; the other statement numbers are on this same policy."
+            else:
+                text = f"Statement number equals the file number{via}. Safe."
+        elif same == "Yes":
+            text = f"Statement number '{sn}' ({match}) contains '{searched}' and points at the same policy as the exact number."
+        elif same == "No - different policy":
+            text = (f"Statement number '{sn}' ({match}) contains '{searched}' but points at another policy "
+                    f"({icm_num or 'no ICM number'}, uuid {uid or '-'}). Stage 2 may compare/update the wrong policy.")
+        else:
+            text = (f"No statement number equals '{num}'{via}; '{sn}' contains it ({match}). "
+                    f"Confirm this is the same policy before updating.")
+        if check and check != "OK":
+            text += f" ERROR: {check}. This policy is not updated."
+        return text
+
+    out_rows: Dict[str, List[dict]] = {k: [] for k in CSR_DUP_GROUPS}
+    error_rows: List[dict] = []
+    for num in file_numbers:
+        searched, rows = num, by_search.get(num) or []
+        if not rows:
+            for cand in search_keys_by_number.get(num, [])[1:]:
+                if by_search.get(cand):
+                    searched, rows = cand, by_search[cand]
+                    break
+        if not rows:
+            tried = [k for k in (search_keys_by_number.get(num) or [num])]
+            searchable = [k for k in tried if len(k) >= 6]
+            if not searchable:
+                reason = (f"'{num}' is shorter than 6 characters, so it is not searched in commission statement "
+                          f"records (a contains-match would hit too many). Reported as policy not found; nothing is updated.")
+            else:
+                reason = (f"No commission statement record (with a policy uuid) contains "
+                          f"{' or '.join(repr(k) for k in searchable)}. Reported as policy not found; nothing is updated.")
+            out_rows["Not in statement records"].append({
+                "Policy No (file)": num,
+                **_details(num),
+                "Group": CSR_DUP_GROUPS["Not in statement records"],
+                "Reason": reason,
+                "Searched numbers": ", ".join(tried),
+            })
+            continue
+        exact_uuids = {str(r.get("policy_uuid") or "") for r in rows
+                       if _csr_match_type(num, r.get("statement_policy_number")) == "Exact"} - {""}
+        others = [r for r in rows if _csr_match_type(num, r.get("statement_policy_number")) != "Exact"]
+        # Found only after removing the suffix, and every statement number points at one
+        # policy: no doubt which policy it is, so it counts as an exact match.
+        trimmed_one = searched != num and len({str(r.get("policy_uuid") or "") for r in rows} - {""}) == 1
+        if trimmed_one:
+            group = "Exact only"
+        elif not exact_uuids:
+            group = "Only duplicates"
+        elif not others:
+            group = "Exact only"
+        elif any(str(r.get("policy_uuid") or "") not in exact_uuids for r in others):
+            group = "Different policy"
+        else:
+            group = "Same policy"
+        ordered = sorted(rows, key=lambda r: (_csr_match_type(num, r.get("statement_policy_number")) != "Exact",
+                                              str(r.get("statement_policy_number") or "")))
+        for r in ordered:
+            uid = str(r.get("policy_uuid") or "")
+            sn = str(r.get("statement_policy_number") or "")
+            match = _csr_match_type(num, sn)
+            if trimmed_one:
+                same = "One policy (suffix removed)"
+            elif match == "Exact":
+                same = "Exact number"
+            elif not exact_uuids:
+                same = "No exact number"
+            else:
+                same = "Yes" if uid in exact_uuids else "No - different policy"
+            check = str(r.get("check") or "")
+            icm_num = str(r.get("icm_policy_number") or "")
+            if trimmed_one:
+                reason = (f"No statement number equals '{num}'; after removing the suffix ('{searched}') "
+                          f"statement number '{sn}' points at one policy only. Treated as exact. Safe.")
+                if check and check != "OK":
+                    reason += f" ERROR: {check}. This policy is not updated."
+            else:
+                reason = _row_reason(group, num, searched, sn, match, same, icm_num, uid, check)
+            row = {
+                "Policy No (file)": num,
+                **_details(num),
+                "Group": CSR_DUP_GROUPS[group],
+                "Reason": reason,
+                "Searched number": searched if searched == num else f"{searched} (suffix removed)",
+                "Statement Policy Number": sn,
+                "Match": match,
+                "Policy uuid (statement record)": uid,
+                "Same policy as exact number": same,
+                "ICM Policy Number": icm_num,
+                "ICM Product": r.get("product_name") or "",
+                "Policy created at": _ts(r.get("policy_created_at")),
+                "Policy created by": r.get("policy_created_by") or "",
+                "Policy check": check,
+            }
+            out_rows[group].append(row)
+            if check and check != "OK":
+                error_rows.append(row)
+    report = {k: pd.DataFrame(v, columns=CSR_NOT_FOUND_COLS if k == "Not in statement records" else CSR_DUP_COLS)
+              for k, v in out_rows.items()}
+    counts = {CSR_DUP_GROUPS[k]: int(df["Policy No (file)"].nunique()) if not df.empty else 0 for k, df in report.items()}
+    report[CSR_ERRORS_SHEET] = pd.DataFrame(error_rows, columns=CSR_DUP_COLS)
+    return report, counts
+
+
+def write_csr_duplicate_excel(report: Dict[str, pd.DataFrame], counts: Dict[str, int], output_dir: str) -> str:
+    """statement_policy_numbers_<ts>.xlsx: Summary, one sheet per group (each row has a Reason),
+    then the statement check errors."""
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(output_dir, f"statement_policy_numbers_{ts}.xlsx")
+    notes = {
+        "Different policy": "Check before any update: Stage 2 may compare and update the wrong policy.",
+        "Same policy": "Safe: every statement number points at one policy.",
+        "Only duplicates": "The file number is only part of the statement number; check it is the same policy.",
+        "Exact only": "Safe. Includes numbers found only after removing the suffix that point at one policy.",
+        "Not in statement records": "Reported as policy not found; nothing is updated.",
+        CSR_ERRORS_SHEET: "Policy uuid not in policies, or statement carrier differs from the policy carrier. Not updated.",
+    }
+    summary = []
+    for k, df in report.items():
+        label = CSR_DUP_GROUPS.get(k, "Statement record check failed")
+        policies = counts.get(label)
+        if policies is None:
+            policies = int(df["Policy No (file)"].nunique()) if not df.empty else 0
+        summary.append({"Sheet": k, "Group": label, "Policies": policies, "Rows": len(df), "Note": notes.get(k, "")})
+    os.makedirs(output_dir, exist_ok=True)
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        sheets = {"Summary": pd.DataFrame(summary)}
+        sheets.update(report)
+        for name, df in sheets.items():
+            df.to_excel(xw, sheet_name=name[:31], index=False)
+            ws = xw.sheets[name[:31]]
+            ws.freeze_panes = "A2"
+            if not df.empty:
+                ws.auto_filter.ref = ws.dimensions
+            for i, col in enumerate(df.columns, start=1):
+                width = 70 if col in ("Reason", "Note") else min(45, max(14, len(str(col)) + 2))
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = width
+    return path
+
+
+# Oct split report ("Updates required"): DB-mismatch policies split by policy_commission
+# updated_at and by the file's effective date; not-found policies split by effective date.
+# A date on/after the cutoff is "On/After Oct".
+OCT_SPLIT_CUTOFF = "2026-10-01"
+OCT_SPLIT_POLICY_COLS = ("policy no", "policy number", "policy", "policyno", "policy_number")
+OCT_SPLIT_EFFECTIVE_COLS = (
+    "effective date", "effective_date", "policy effective date", "effective dt",
+    "eff date", "eff_date", "policy effective", "effectivedate",
+)
+# Sheet key -> label. Sheet keys are Excel sheet names (max 31 chars, no "/").
+OCT_SPLIT_LABELS = {
+    "PC updated Before Oct": "Policy commission updated before Oct",
+    "PC updated On-After Oct": "Policy commission updated on/after Oct",
+    "Eff Before Oct": "Policies with effective date before Oct",
+    "Eff On-After Oct": "Policies with effective date on/after Oct",
+    "Not found (eff Before Oct)": "Policy not found (effective date: Before Oct)",
+    "Not found (eff On-After Oct)": "Policies not found (effective date: On/After Oct)",
+    "Mismatch no PC date": "DB mismatch, no policy_commission date",
+    "Mismatch no eff date": "DB mismatch, no effective date in file",
+    "Not found no eff date": "Policy not found, no effective date in file",
+}
+# Always shown (count 0 included); the rest only when they have policies.
+OCT_SPLIT_SHEETS = tuple(list(OCT_SPLIT_LABELS)[:6])
+OCT_SPLIT_NOT_FOUND_STATUS = "NO_POLICY_FOUND_IN_DB"
+# Never compared, so not a DB mismatch.
+OCT_SPLIT_SKIP_STATUSES = {"STATEMENT_POLICY_CHECK_FAILED", "AMBIGUOUS_SIMILAR_MATCH"}
+
+OCT_SPLIT_MISMATCH_COLS = [
+    "Policy No", "APL Product Name", "ICM Product Name", "From Month", "To Month", "Stage2_Status",
+    "File Amount", "DB_Value", "File_Value", "Difference", "Issue_Party",
+    "Affected_Person", "Affected_Amounts",
+    "Effective Date", "Latest PC updated_at (policy)",
+    "PC created_at", "PC created_by", "PC updated_at", "PC updated_by",
+    "Policy_Created_At", "Policy_Created_By", "Policy UUID", "Reason",
+]
+OCT_SPLIT_NOT_FOUND_COLS = [
+    "Policy No", "APL Product Name", "ICM Product Name", "From Month", "To Month", "File Amount",
+    "Effective Date", "Stage2_Status", "Reason",
+]
+
+
+def build_oct_split_report(
+    df_stage2_matched: pd.DataFrame,
+    df_stage2_unmatched: pd.DataFrame,
+    cutoff: str = OCT_SPLIT_CUTOFF,
+) -> Dict[str, pd.DataFrame]:
+    """
+    Split Stage 2 results by the Oct cutoff. Each sheet holds the detail rows (one per
+    file row); counts are unique policies.
+
+    - DB mismatch policies (an unmatched row other than not-found / statement-check /
+      ambiguous). Each such policy is in two sheets:
+        * by its latest policy_commission updated_at (created_at when blank), the latest
+          across all its Stage 2 rows, matched ones included;
+        * by the file's effective date (earliest in the policy's rows).
+      Only the mismatched rows are listed.
+    - NO_POLICY_FOUND_IN_DB policies: by the file's effective date.
+    Policies with no usable date go to the "no ... date" sheets.
+    """
+    cut = pd.Timestamp(cutoff, tz="UTC")
+    parts: Dict[str, List[pd.DataFrame]] = {k: [] for k in OCT_SPLIT_LABELS}
+
+    def _result() -> Dict[str, pd.DataFrame]:
+        res = {}
+        for k, frames_k in parts.items():
+            cols = OCT_SPLIT_NOT_FOUND_COLS if k.startswith("Not found") else OCT_SPLIT_MISMATCH_COLS
+            res[k] = pd.concat(frames_k, ignore_index=True) if frames_k else pd.DataFrame(columns=cols)
+        return res
+
+    frames = [d for d in (df_stage2_matched, df_stage2_unmatched) if d is not None and not d.empty]
+    if not frames:
+        return _result()
+    df_all = pd.concat(frames, ignore_index=True)
+    pol_col = _find_col(df_all, OCT_SPLIT_POLICY_COLS)
+    if not pol_col or "Stage2_Status" not in df_all.columns:
+        return _result()
+    prod_col = _find_col(df_all, ("product", "product name", "product_name", "plan"))
+    # products.name of the matched policy in ICM (Stage 2 ICM_Product_Name); blank when not found.
+    icm_prod_col = _find_col(df_all, ("icm_product_name", "icm product name"))
+    eff_col = _find_col(df_all, OCT_SPLIT_EFFECTIVE_COLS)
+    fm_col = _find_col(df_all, ("from month", "from_month", "month from", "month_from"))
+    tm_col = _find_col(df_all, ("to month", "to_month", "month to", "month_to"))
+    amt_col = _find_col(df_all, ("amount", "fee amount", "fee_amount", "carrier commission"))
+
+    def _ts(series: pd.Series) -> pd.Series:
+        return pd.to_datetime(series.where(series.astype(str).str.strip() != ""), errors="coerce", utc=True)
+
+    def _col(name: Optional[str]) -> pd.Series:
+        if name and name in df_all.columns:
+            return df_all[name]
+        return pd.Series([""] * len(df_all), index=df_all.index)
+
+    df_all = df_all.copy()
+    df_all["_pol"] = df_all[pol_col].astype(str).str.strip()
+    upd = _ts(_col("updated_at"))
+    crt = _ts(_col("created_at"))
+    df_all["_pc_date"] = upd.fillna(crt)
+    df_all["_eff_date"] = _ts(_col(eff_col)) if eff_col else pd.Series(pd.NaT, index=df_all.index, dtype="datetime64[ns, UTC]")
+
+    def _fmt(ts_val, with_time: bool) -> str:
+        if pd.isna(ts_val):
+            return ""
+        return ts_val.strftime("%Y-%m-%d %H:%M:%S" if with_time else "%Y-%m-%d")
+
+    def _detail(rows: pd.DataFrame, eff_date, pc_date, not_found: bool) -> pd.DataFrame:
+        d = pd.DataFrame({
+            "Policy No": rows["_pol"].values,
+            "APL Product Name": rows[prod_col].values if prod_col else "",
+            "ICM Product Name": rows[icm_prod_col].values if icm_prod_col else "",
+            "From Month": rows[fm_col].values if fm_col else "",
+            "To Month": rows[tm_col].values if tm_col else "",
+            "File Amount": rows[amt_col].values if amt_col else "",
+            "Effective Date": _fmt(eff_date, False),
+            "Stage2_Status": rows["Stage2_Status"].values,
+            "Reason": rows["Stage2_Unmatched_Reason"].values if "Stage2_Unmatched_Reason" in rows.columns else "",
+        })
+        if not_found:
+            return d[OCT_SPLIT_NOT_FOUND_COLS]
+        extra = {
+            "DB_Value": "DB_Value", "File_Value": "File_Value", "Difference": "Difference",
+            "Issue_Party": "Issue_Party", "Affected_Person": "Affected_Person",
+            "Affected_Amounts": "Affected_Amounts",
+            "PC created_at": "created_at", "PC created_by": "created_by",
+            "PC updated_at": "updated_at", "PC updated_by": "updated_by",
+            "Policy_Created_At": "Policy_Created_At", "Policy_Created_By": "Policy_Created_By",
+            "Policy UUID": "obtained_policy_uuid",
+        }
+        for out_name, src in extra.items():
+            d[out_name] = rows[src].values if src in rows.columns else ""
+        d["Latest PC updated_at (policy)"] = _fmt(pc_date, True)
+        return d[OCT_SPLIT_MISMATCH_COLS]
+
+    for pol, g in df_all.groupby("_pol", sort=True):
+        if not pol or pol.lower() in ("nan", "none"):
+            continue
+        eff = g["_eff_date"].dropna()
+        eff_date = eff.min() if not eff.empty else pd.NaT
+        if OCT_SPLIT_NOT_FOUND_STATUS in set(g["Stage2_Status"].astype(str)):
+            if pd.isna(eff_date):
+                key = "Not found no eff date"
+            else:
+                key = "Not found (eff On-After Oct)" if eff_date >= cut else "Not found (eff Before Oct)"
+            rows = g[g["Stage2_Status"] == OCT_SPLIT_NOT_FOUND_STATUS]
+            parts[key].append(_detail(rows, eff_date, pd.NaT, True))
+            continue
+        mism = g[(g["Stage2_Status"] != "MATCHED") & (~g["Stage2_Status"].isin(OCT_SPLIT_SKIP_STATUSES))]
+        if mism.empty:
+            continue
+        pc_dates = g["_pc_date"].dropna()
+        pc_date = pc_dates.max() if not pc_dates.empty else pd.NaT
+        detail = _detail(mism, eff_date, pc_date, False)
+        if pd.isna(pc_date):
+            parts["Mismatch no PC date"].append(detail)
+        else:
+            parts["PC updated On-After Oct" if pc_date >= cut else "PC updated Before Oct"].append(detail)
+        if pd.isna(eff_date):
+            parts["Mismatch no eff date"].append(detail)
+        else:
+            parts["Eff On-After Oct" if eff_date >= cut else "Eff Before Oct"].append(detail)
+    return _result()
+
+
+def oct_split_counts(report: Dict[str, pd.DataFrame]) -> Dict[str, int]:
+    """Unique policies per Oct split group, keyed by the display label."""
+    out = {}
+    for k, label in OCT_SPLIT_LABELS.items():
+        df = report.get(k)
+        out[label] = int(df["Policy No"].nunique()) if df is not None and not df.empty else 0
+    return out
+
+
+def write_oct_split_excel(report: Dict[str, pd.DataFrame], output_dir: str, cutoff: str = OCT_SPLIT_CUTOFF) -> str:
+    """
+    Write oct_split_policies_<ts>.xlsx: a Summary sheet (policy counts), then one detail
+    sheet per group. The six main groups always get a sheet; the no-date groups only when
+    they have policies.
+    """
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(output_dir, f"oct_split_policies_{ts}.xlsx")
+    counts = oct_split_counts(report)
+    summary_rows = [{"Group": label, "Policies": counts[label], "Rows": len(report.get(k, []))}
+                    for k, label in OCT_SPLIT_LABELS.items()
+                    if k in OCT_SPLIT_SHEETS or counts[label]]
+    summary_rows.append({"Group": "Cutoff (on/after = On/After Oct)", "Policies": cutoff, "Rows": ""})
+    with pd.ExcelWriter(path) as xw:
+        pd.DataFrame(summary_rows).to_excel(xw, sheet_name="Summary", index=False)
+        for k in OCT_SPLIT_LABELS:
+            df = report.get(k)
+            if k in OCT_SPLIT_SHEETS or (df is not None and not df.empty):
+                df.to_excel(xw, sheet_name=k, index=False)
+    return path
+
+
+# Planned changes report: every rule the update would delete, delete and post again, post
+# new or hold back, with why and what changes in the system. Written before any DELETE / POST.
+PLAN_ACTIONS = {
+    "Delete and post again": (
+        "The system rule for these months differs from the file (shares, fee / rate, payout type, "
+        "months or commission type). A policy commission rule is never edited in place (no PUT), "
+        "so the old rule is deleted and the file values are posted as a new rule.",
+        "The old rule uuid is removed and a new rule (new uuid) holds the file values for the same "
+        "months. Changed shares, fee, payout type and months take effect; a person in the system "
+        "rule but not in the file is dropped; an unchanged person keeps the same user. created_at / "
+        "created_by become this update's time and user. Rules that already match are not touched.",
+    ),
+    "Delete only (permanent)": (
+        "The system rule sits inside months the file now covers with other slabs (for example system "
+        "13-24 while the file has 12-36), and no file slab has its months. Keeping it would overlap "
+        "the posted file slabs and pay those months twice.",
+        "The rule is deleted and nothing is posted in its place, so it is gone permanently. Its months "
+        "are paid by the file slab that covers them. Its old values stay only in the DB snapshot and "
+        "in this report.",
+    ),
+    "Post new": (
+        "The file has a slab for months the system has no rule for.",
+        "A new rule is added. Nothing is deleted.",
+    ),
+    "Held back": (
+        "The rule failed the final checks (missing user, shares not 100%, negative share, ...).",
+        "Nothing changes: the system rule is not deleted and nothing is posted.",
+    ),
+}
+PLAN_COLS = [
+    "Policy No", "Policy uuid", "Months", "Action", "Rule uuid deleted",
+    "System today (before)", "After the update (posted)", "Differences", "Why", "What changes",
+]
+
+
+def _rule_brief(splits, fee, payout, month_from, month_to) -> str:
+    """'Months 1-12 | Fixed Fee 22 | Agency 7% / Sam Lee (Sales Leader) 27% / ...'"""
+    try:
+        pay = int(payout) if payout not in (None, "") else None
+    except (TypeError, ValueError):
+        pay = 1 if str(payout).strip().upper() in ("FIXED FEE", "FIXED_FEE") else 2
+    pay_lbl = {1: "Fixed Fee", 2: "Percentage"}.get(pay, str(payout or ""))
+    people = []
+    for s in sorted(_split_list(splits), key=lambda x: int(x.get("order") or 999)):
+        name = " ".join(str(s.get("user_name") or "").split())
+        role = str(s.get("role") or s.get("contract") or "").strip()
+        if str(role).lower() == "agency" and not name:
+            name = "Agency"
+        lbl = f"{name} ({role})" if role and role.lower() != "agency" else (name or role or "?")
+        people.append(f"{lbl} {float(s.get('commission_value') or 0.0):g}%")
+    parts = [_md_months(month_from, month_to)]
+    if pay_lbl or fee not in (None, ""):
+        parts.append(f"{pay_lbl} {float(fee or 0.0):g}".strip())
+    if people:
+        parts.append(" / ".join(people))
+    return " | ".join(parts)
+
+
+def _db_rule_brief(rec: Optional[dict]) -> str:
+    if not rec:
+        return ""
+    return _rule_brief(rec.get("commission_split"), rec.get("fee_amount"), rec.get("payout_method"),
+                       rec.get("month_from"), rec.get("month_to"))
+
+
+def _payload_brief(p: dict) -> str:
+    return _rule_brief(p.get("commissionSplit"), p.get("feeAmount"), p.get("payoutMethod"),
+                       p.get("monthFrom"), p.get("monthTo"))
+
+
+def build_planned_changes(missing_payloads: list, mismatch_payloads: list, blocked_payloads: list) -> pd.DataFrame:
+    rows = []
+
+    def _add(p: dict, action: str, before: str, after: str, extra_why: str = ""):
+        why, what = PLAN_ACTIONS[action]
+        diffs = "; ".join(" ".join(l.split()) for l in str(p.get("_diff_text") or "").splitlines() if l.strip())
+        rows.append({
+            "Policy No": p.get("policyNumber") or "",
+            "Policy uuid": p.get("policyUuid") or "",
+            "Months": _md_months(p.get("monthFrom"), p.get("monthTo")),
+            "Action": action,
+            "Rule uuid deleted": (p.get("rule_uuid") or "") if action in ("Delete and post again", "Delete only (permanent)") else "",
+            "System today (before)": before,
+            "After the update (posted)": after,
+            "Differences": diffs,
+            "Why": f"{why} {extra_why}".strip(),
+            "What changes": what,
+        })
+
+    for p in mismatch_payloads or []:
+        if p.get("_delete_only"):
+            _add(p, "Delete only (permanent)", p.get("_db_before") or "", "(nothing posted)")
+        else:
+            _add(p, "Delete and post again", p.get("_db_before") or "", _payload_brief(p))
+    for p in missing_payloads or []:
+        _add(p, "Post new", "(no rule for these months)", _payload_brief(p))
+    for p in blocked_payloads or []:
+        _add(p, "Held back", p.get("_db_before") or "", "(not posted)",
+             extra_why=f"Reason: {p.get('_issue_reason') or 'failed the final checks'}.")
+    return pd.DataFrame(rows, columns=PLAN_COLS)
+
+
+def planned_changes_counts(df: pd.DataFrame) -> Dict[str, Tuple[int, int]]:
+    """{action: (rules, policies)} in PLAN_ACTIONS order."""
+    out = {}
+    for action in PLAN_ACTIONS:
+        sub = df[df["Action"] == action] if not df.empty else df
+        out[action] = (len(sub), int(sub["Policy No"].nunique()) if not sub.empty else 0)
+    return out
+
+
+def write_planned_changes_excel(df: pd.DataFrame, output_dir: str) -> str:
+    """planned_commission_changes_<ts>.xlsx: Summary (why / what changes per action), then one sheet per action."""
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(output_dir, f"planned_commission_changes_{ts}.xlsx")
+    counts = planned_changes_counts(df)
+    summary = [{"Action": a, "Rules": counts[a][0], "Policies": counts[a][1], "Why": w, "What changes": c}
+               for a, (w, c) in PLAN_ACTIONS.items()]
+    os.makedirs(output_dir, exist_ok=True)
+    with pd.ExcelWriter(path) as xw:
+        pd.DataFrame(summary).to_excel(xw, sheet_name="Summary", index=False)
+        for action in PLAN_ACTIONS:
+            sub = df[df["Action"] == action] if not df.empty else df
+            sub.to_excel(xw, sheet_name=action[:31], index=False)
+    return path
 
 
 def write_updated_policies_list(
@@ -4323,8 +5170,20 @@ def fetch_db_commission_snapshot(
             if not db_records and pol_recs:
                 db_records = pol_recs
 
+        # The lookup is a LIKE match in commission_statement_records, so one file number can
+        # point at several policies. Keep one policy (narrowed by product) or show it as ambiguous.
+        missing_status = "NOT_FOUND_IN_DB"
+        snap_uuids = {str(r.get("policy_uuid") or "").strip() for r in db_records} - {""}
+        if len(snap_uuids) > 1:
+            picked, _ = pick_policy_by_product(db_records, prod_name, prod_name)
+            if not picked:
+                picked, _ = pick_policy_by_product(db_map.get(pol_number, []), prod_name, prod_name)
+            db_records = picked or []
+            if not db_records:
+                missing_status = f"AMBIGUOUS_MATCHES_{len(snap_uuids)}_POLICIES"
+
         if not db_records:
-            # Policy not found in DB at all — emit a single placeholder row
+            # Policy not found in DB (or ambiguous) — emit a single placeholder row
             output_rows.append({
                 out_pol_col:        pol_number,
                 out_prod_col:       prod_name,
@@ -4339,9 +5198,13 @@ def fetch_db_commission_snapshot(
                 "Payout Method":     "",
                 "Rule Name":         "",
                 "DB Commission UUID": "",
-                "DB_Status":         "NOT_FOUND_IN_DB",
+                "DB_Status":         missing_status,
+                "ICM Product Name":  "",
             })
             continue
+
+        # Product name of the matched policy in ICM (products.name); the file product stays in out_prod_col.
+        icm_prod_name = next((str(r.get("product_name") or "").strip() for r in db_records if r.get("product_name")), "")
 
         # Filter DB commission records to the tier (month range) matching the file group
         tier_records = [
@@ -4367,6 +5230,7 @@ def fetch_db_commission_snapshot(
                 "Rule Name":         "",
                 "DB Commission UUID": "",
                 "DB_Status":         "NO_COMMISSION_RULES_IN_DB",
+                "ICM Product Name":  icm_prod_name,
             })
             continue
 
@@ -4428,6 +5292,7 @@ def fetch_db_commission_snapshot(
                     "Rule Name":         rule_name,
                     "DB Commission UUID": db_commission_uuid,
                     "DB_Status":         "DB_VALUE",
+                    "ICM Product Name":  icm_prod_name,
                 })
             else:
                 # Sort split entries by order (ascending) for consistent row order
@@ -4461,6 +5326,7 @@ def fetch_db_commission_snapshot(
                         "Rule Name":         rule_name,
                         "DB Commission UUID": db_commission_uuid,
                         "DB_Status":         "DB_VALUE",
+                        "ICM Product Name":  icm_prod_name,
                     })
 
     return pd.DataFrame(output_rows)
@@ -4487,7 +5353,7 @@ def export_db_commission_snapshot(
         return snapshot_path
 
     # Build preferred column order: mirror file columns first, then DB-only extras
-    db_extra_cols  = ["Carrier Commission", "Payout Method", "Rule Name", "DB Commission UUID", "DB_Status"]
+    db_extra_cols  = ["ICM Product Name", "Carrier Commission", "Payout Method", "Rule Name", "DB Commission UUID", "DB_Status"]
     file_like_cols = [c for c in df_snapshot.columns if c not in db_extra_cols]
 
     # If we have the original file columns, use them to anchor ordering
@@ -4743,6 +5609,7 @@ def run_post_commission_payloads(
         payload_to_send = dict(payload)
         diff_text = payload_to_send.pop("_diff_text", "")
         payload_to_send.pop("_issue_reason", None)
+        payload_to_send.pop("_db_before", None)
         pol_num = str(payload.get("policyNumber") or payload_to_send.get("policyNumber") or "Unknown")
         month_from = payload.get("monthFrom")
         month_to = payload.get("monthTo")
@@ -4984,6 +5851,288 @@ def write_policy_update_status_excel(
     return out_path
 
 
+FINAL_STATUS_UPDATED = "Updated"
+FINAL_STATUS_MATCHED = "Already matched"
+FINAL_STATUS_NOT_UPDATED = "Not updated"
+
+# Why a policy was not updated: (group label, pattern searched in each of its reasons).
+# A policy with several reasons is counted once, in the first group that matches, so the
+# group counts add up to "Not updated".
+NOT_UPDATED_GROUPS: Tuple[Tuple[str, str], ...] = (
+    ("API DELETE / POST failed", r"^(POST failed|API DELETE failed)"),
+    ("DELETE / POST not run or not confirmed",
+     r"^(Not updated \[|Mismatch not updated|DB slab .* not deleted)"),
+    ("Held back: writing agent differs", r"^Not posted .*does not match writing agent"),
+    ("Held back: other split check", r"^Not posted "),
+    ("Ambiguous: number matches several policies",
+     r"^Policy number .*matched (\d+|multiple|several) ?policies|^Policy number matched several"),
+    ("Policy not found in statement records", r"^Policy number .* not found"),
+    ("Statement record check failed", r"commission statement record check failed"),
+    ("File check: wrong number of split rows", r"^File check failed .*split rows instead of"),
+    ("File check: negative split share", r"^File check failed .*negative split share"),
+    ("File check: person missing from a slab", r"^File check failed .*must have the same people"),
+    ("File check: other", r"^File check failed"),
+    ("Override (OVR) on hold", r"^Override \(OVR\)"),
+    ("Zero commission only", r"^Every commission row is zero"),
+)
+NOT_UPDATED_OTHER = "Other"
+
+
+def not_updated_group(reasons: List[str]) -> str:
+    """The one NOT_UPDATED_GROUPS label a policy is counted under."""
+    for label, pattern in NOT_UPDATED_GROUPS:
+        if any(re.search(pattern, str(r)) for r in reasons):
+            return label
+    return NOT_UPDATED_OTHER
+
+
+def write_final_policy_report(
+    output_dir: str,
+    *,
+    df_input: pd.DataFrame,
+    df_override_on_hold: Optional[pd.DataFrame] = None,
+    df_stage1_zero: Optional[pd.DataFrame] = None,
+    df_stage1_valid: Optional[pd.DataFrame] = None,
+    df_stage1_invalid: Optional[pd.DataFrame] = None,
+    df_stage2_matched: Optional[pd.DataFrame] = None,
+    df_stage2_ambiguous: Optional[pd.DataFrame] = None,
+    df_stage2_unmatched: Optional[pd.DataFrame] = None,
+    missing_payloads: Optional[list] = None,
+    mismatch_payloads: Optional[list] = None,
+    blocked_payloads: Optional[list] = None,
+    post_payloads: Optional[list] = None,
+    post_results: Optional[List[dict]] = None,
+    deleted_ok: Optional[Set[str]] = None,
+    deleted_failed: Optional[Set[str]] = None,
+    delete_fail_reasons: Optional[Dict[str, str]] = None,
+    post_skipped_reason: Optional[str] = None,
+    not_run_reason: str = "",
+    run_note: str = "",
+) -> Tuple[str, Dict[str, int]]:
+    """
+    final_policy_update_report_<ts>.xlsx, written after all DELETE / POST work. One status per
+    file policy:
+      Updated          every DELETE / POST for the policy succeeded
+      Already matched  every slab matched the DB; nothing to change
+      Not updated      anything else; Reason lists every cause, comma separated
+                       (a policy with some slabs updated and some not is here, marked Partial)
+    Sheets: Summary, Updated policies, Already matched, Not updated, All policies.
+    Returns (path, {status: policies}).
+    """
+    deleted_ok = deleted_ok or set()
+    deleted_failed = deleted_failed or set()
+    delete_fail_reasons = delete_fail_reasons or {}
+    post_results = post_results or []
+
+    def _pol(v) -> str:
+        s = str(v if v is not None else "").replace("'", "").strip()
+        return "" if s.lower() in ("", "nan", "none") else s
+
+    def _months(mf, mt) -> str:
+        if mf in (None, "") and mt in (None, ""):
+            return ""
+        return f"months {mf if mf not in (None, '') else '?'}-{mt if mt not in (None, '') else 'open'}"
+
+    info: Dict[str, dict] = {}
+
+    def _get(pol: str) -> dict:
+        return info.setdefault(pol, {"ok": [], "fail": [], "products": []})
+
+    def _add(lst: list, text: str) -> None:
+        text = " ".join(str(text or "").split())
+        if text and text not in lst:
+            lst.append(text)
+
+    def _rows(df: Optional[pd.DataFrame]):
+        if df is None or df.empty:
+            return []
+        pc = _find_col(df, OCT_SPLIT_POLICY_COLS)
+        if not pc:
+            return []
+        return [(p, r) for p, (_, r) in zip(df[pc].map(_pol), df.iterrows()) if p]
+
+    # Every policy in the input, in file order, with its product(s)
+    order: List[str] = []
+    in_pc = _find_col(df_input, OCT_SPLIT_POLICY_COLS) if df_input is not None and not df_input.empty else None
+    in_prod = _find_col(df_input, ("product", "product name", "product_name")) if in_pc else None
+    if in_pc:
+        for pol, prod in zip(df_input[in_pc].map(_pol), df_input[in_prod] if in_prod else [""] * len(df_input)):
+            if not pol:
+                continue
+            if pol not in info:
+                order.append(pol)
+            rec_in = _get(pol)
+            p = " ".join(str(prod or "").split())
+            if p and p.lower() != "nan":
+                _add(rec_in["products"], p)
+
+    # Not validated at all
+    for pol, _r in _rows(df_override_on_hold):
+        _add(_get(pol)["fail"], "Override (OVR) rows on hold: not validated, deleted or posted")
+    s1_pols = {p for p, _ in _rows(df_stage1_valid)} | {p for p, _ in _rows(df_stage1_invalid)}
+    for pol, _r in _rows(df_stage1_zero):
+        if pol not in s1_pols:
+            _add(_get(pol)["fail"], "Every commission row is zero, so the rows were ignored")
+
+    fm_names = ("from month", "from_month", "month from", "month_from")
+    tm_names = ("to month", "to_month", "month to", "month_to")
+
+    def _band(r: pd.Series) -> str:
+        fm = next((r[c] for c in r.index if str(c).strip().lower() in fm_names), "")
+        tm = next((r[c] for c in r.index if str(c).strip().lower() in tm_names), "")
+        b = _months(_pol(fm), _pol(tm))
+        return f"[{b}] " if b else ""
+
+    for pol, r in _rows(df_stage1_invalid):
+        why = _pol(r.get("Stage1_Error_Reason")) or _pol(r.get("Stage1_Status")) or "failed file checks"
+        _add(_get(pol)["fail"], f"File check failed {_band(r)}{why}")
+    for pol, r in _rows(df_stage2_ambiguous):
+        _add(_get(pol)["fail"], _pol(r.get("Stage2_Unmatched_Reason")) or "Policy number matched several policies")
+    terminal = {"NO_POLICY_FOUND_IN_DB", "STATEMENT_POLICY_CHECK_FAILED", "AMBIGUOUS_SIMILAR_MATCH"}
+    unmatched_reasons: Dict[str, List[str]] = {}
+    for pol, r in _rows(df_stage2_unmatched):
+        status = _pol(r.get("Stage2_Status"))
+        why = _pol(r.get("Stage2_Unmatched_Reason")) or status or "DB differs from the file"
+        if status in terminal:
+            _add(_get(pol)["fail"], why)
+        else:
+            _add(unmatched_reasons.setdefault(pol, []), f"{_band(r)}{why}")
+
+    # Rules held back by the final split checks (never deleted or posted)
+    for p in blocked_payloads or []:
+        pol = _pol(p.get("policyNumber"))
+        if pol:
+            why = _pol(p.get("_issue_reason")) or "failed the split checks"
+            _add(_get(pol)["fail"],
+                 f"Not posted [{_months(p.get('monthFrom'), p.get('monthTo'))}]: {why}")
+
+    # POST results
+    done_keys: Set[Tuple[str, str, str]] = set()
+    for r in post_results:
+        pol = _pol(r.get("policyNumber"))
+        if not pol:
+            continue
+        key = (pol, str(r.get("monthFrom")), str(r.get("monthTo")))
+        done_keys.add(key)
+        band = _months(r.get("monthFrom"), r.get("monthTo"))
+        if r.get("status") == "Updated":
+            _add(_get(pol)["ok"], f"Posted {band}".strip())
+        else:
+            _add(_get(pol)["fail"], f"POST failed [{band}]: {_pol(r.get('reason')) or 'not updated'}")
+
+    # Rules that needed a change but were not posted
+    posted_keys = {(_pol(p.get("policyNumber")), str(p.get("monthFrom")), str(p.get("monthTo")))
+                   for p in (post_payloads or [])}
+    stop_reason = post_skipped_reason or not_run_reason or "DELETE / POST was not run"
+    for p in list(missing_payloads or []) + list(mismatch_payloads or []):
+        if p.get("_delete_only"):
+            continue
+        pol = _pol(p.get("policyNumber"))
+        if not pol:
+            continue
+        key = (pol, str(p.get("monthFrom")), str(p.get("monthTo")))
+        if key in done_keys:
+            continue
+        band = _months(p.get("monthFrom"), p.get("monthTo"))
+        if key not in posted_keys and not post_skipped_reason:
+            _add(_get(pol)["fail"], f"Mismatch not updated [{band}]: this run posted missing rules only")
+        else:
+            _add(_get(pol)["fail"], f"Not updated [{band}]: {stop_reason}")
+
+    # DELETE results (uuid -> policy through the mismatch payloads)
+    uuid_pol: Dict[str, Tuple[str, str, bool]] = {}
+    for p in mismatch_payloads or []:
+        uid = str(p.get("rule_uuid") or "").strip()
+        if uid:
+            uuid_pol[uid] = (_pol(p.get("policyNumber")), _months(p.get("monthFrom"), p.get("monthTo")),
+                             bool(p.get("_delete_only")))
+    for uid, (pol, band, delete_only) in uuid_pol.items():
+        if not pol:
+            continue
+        if uid in deleted_failed:
+            _add(_get(pol)["fail"], f"API DELETE failed [{band}] ({uid}): {delete_fail_reasons.get(uid, 'unknown error')}")
+        elif delete_only:
+            if uid in deleted_ok:
+                _add(_get(pol)["ok"], f"Deleted DB slab {band} (inside the file months)")
+            else:
+                _add(_get(pol)["fail"], f"DB slab {band} inside the file months not deleted: {stop_reason}")
+
+    # DB differed but nothing above explains why the policy was not changed
+    for pol, reasons in unmatched_reasons.items():
+        rec = _get(pol)
+        if not rec["ok"] and not rec["fail"]:
+            for why in reasons:
+                _add(rec["fail"], why)
+
+    matched_pols = {p for p, _ in _rows(df_stage2_matched)}
+    for pol in info:
+        if pol not in order:
+            order.append(pol)
+
+    all_rows, updated_rows, matched_rows, not_rows = [], [], [], []
+    for pol in order:
+        rec = info[pol]
+        products = ", ".join(rec["products"])
+        if rec["ok"] and not rec["fail"]:
+            status, reason = FINAL_STATUS_UPDATED, ""
+            updated_rows.append({"Policy No": pol, "Product": products, "What was updated": ", ".join(rec["ok"])})
+        elif rec["fail"]:
+            status = FINAL_STATUS_NOT_UPDATED
+            reason = ", ".join(rec["fail"])
+            partial = (f"Partial: {', '.join(rec['ok'])}" if rec["ok"] else "")
+            not_rows.append({"Policy No": pol, "Product": products, "Partially updated": partial,
+                             "Reason group": not_updated_group(rec["fail"]), "Reason": reason[:32000]})
+        elif pol in matched_pols:
+            status, reason = FINAL_STATUS_MATCHED, ""
+            matched_rows.append({"Policy No": pol, "Product": products})
+        else:
+            status = FINAL_STATUS_NOT_UPDATED
+            reason = "No validation result for this policy (check the duplicate / zero-commission files)"
+            not_rows.append({"Policy No": pol, "Product": products, "Partially updated": "",
+                             "Reason group": NOT_UPDATED_OTHER, "Reason": reason})
+        all_rows.append({"Policy No": pol, "Product": products, "Status": status,
+                         "What was updated": ", ".join(rec["ok"]), "Reason": reason[:32000]})
+
+    counts = {
+        "Policies in the file": len(order),
+        FINAL_STATUS_UPDATED: len(updated_rows),
+        FINAL_STATUS_MATCHED: len(matched_rows),
+        FINAL_STATUS_NOT_UPDATED: len(not_rows),
+        "  of which partially updated": sum(1 for r in not_rows if r["Partially updated"]),
+    }
+    # Split of "Not updated" by reason, largest first (each policy counted once)
+    group_counts = pd.Series([r["Reason group"] for r in not_rows], dtype=str).value_counts()
+    for label, n in group_counts.items():
+        counts[f"  Reason - {label}"] = int(n)
+    summary = [{"Metric": k, "Policies": v} for k, v in counts.items()]
+    if run_note:
+        summary.append({"Metric": "Run note", "Policies": run_note})
+
+    sheets = {
+        "Summary": pd.DataFrame(summary, columns=["Metric", "Policies"]),
+        "Updated policies": pd.DataFrame(updated_rows, columns=["Policy No", "Product", "What was updated"]),
+        "Already matched": pd.DataFrame(matched_rows, columns=["Policy No", "Product"]),
+        "Not updated": pd.DataFrame(not_rows, columns=["Policy No", "Product", "Partially updated",
+                                                       "Reason group", "Reason"]),
+        "All policies": pd.DataFrame(all_rows, columns=["Policy No", "Product", "Status", "What was updated", "Reason"]),
+    }
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_path = os.path.join(output_dir, f"final_policy_update_report_{ts}.xlsx")
+    os.makedirs(output_dir, exist_ok=True)
+    with pd.ExcelWriter(out_path, engine="openpyxl") as xw:
+        for name, frame in sheets.items():
+            frame.to_excel(xw, sheet_name=name, index=False)
+            ws = xw.sheets[name]
+            ws.freeze_panes = "A2"
+            if not frame.empty:
+                ws.auto_filter.ref = ws.dimensions
+            for i, col in enumerate(frame.columns, start=1):
+                width = (100 if col == "Reason" else 60 if col in ("What was updated", "Partially updated")
+                         else 46 if col in ("Reason group", "Metric") else 22)
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = width
+    return out_path, counts
+
+
 # ---------------------------------------------------------------------------
 # Readable validation summary (validation_summary_<run>.md)
 # ---------------------------------------------------------------------------
@@ -4993,6 +6142,7 @@ STAGE1_STATUS_TEXT = {
     "INVALID_POLICY_ROW_COUNT": "Each month band needs 3 or 4 people (Agency, Sales Leader, Agent, and an optional Sub Agent). This band has a different number.",
     "INVALID_OVERRIDE_LEVELS": "An override needs an Agency, a Sales Leader and an Agent. One of them is missing and could not be taken from the policy's regular rule.",
     "NEGATIVE_SPLIT_SHARE": "One person's share works out below 0%, so a higher level is paid less than the level under it.",
+    "INCONSISTENT_SLAB_PEOPLE": "A person in the policy's other month bands is missing from this band. Every band must have the same people, so this band is dropped and not posted.",
     "INVALID_SPLIT_SUM": "The shares in this band do not add up to 100%.",
     "MISSING_POLICY_NUMBER": "The row has no policy number.",
     "UNMATCHED_MONTH_RANGE": "The months do not fit any tier in the rate sheet.",
@@ -5144,9 +6294,22 @@ def write_readable_summary_md(
     mismatch_payloads: list,
     blocked_payloads: list,
     snapshot_path: Optional[str] = None,
+    oct_counts: Optional[Dict[str, int]] = None,
+    oct_split_path: str = "",
+    csr_counts: Optional[Dict[str, int]] = None,
+    csr_report_path: str = "",
+    planned_counts: Optional[Dict[str, Tuple[int, int]]] = None,
+    planned_changes_path: str = "",
 ) -> None:
     """Write the validation summary in plain language, one entry per policy + month band."""
     c = counts
+    # Policies whose commission statement record failed the policy check are listed on their
+    # own (not with the differences): they are never compared or updated.
+    df_stmt_failed = pd.DataFrame()
+    if df_stage2_unmatched is not None and not df_stage2_unmatched.empty and "Stage2_Status" in df_stage2_unmatched.columns:
+        _stmt_mask = df_stage2_unmatched["Stage2_Status"] == "STATEMENT_POLICY_CHECK_FAILED"
+        df_stmt_failed = df_stage2_unmatched[_stmt_mask]
+        df_stage2_unmatched = df_stage2_unmatched[~_stmt_mask]
     n_post_new = len(missing_payloads or [])
     n_replace = sum(1 for p in (mismatch_payloads or []) if not p.get("_delete_only"))
     n_delete_only = sum(1 for p in (mismatch_payloads or []) if p.get("_delete_only"))
@@ -5169,7 +6332,41 @@ def write_readable_summary_md(
     W.append(f"| ⚠️ Different from the system, or missing there | {c['s2_unmatch']:,} | {c.get('s2_unmatch_pols', 0):,} |")
     if c.get("s2_ambig"):
         W.append(f"| ⚠️ Could not tell which policy (not compared) | {c['s2_ambig']:,} | {c.get('s2_ambig_pols', 0):,} |")
+    if not df_stmt_failed.empty:
+        W.append(f"| ⛔ Statement record failed the policy check (not updated) | {len(df_stmt_failed):,} | {df_stmt_failed[_find_col(df_stmt_failed, ('policy no', 'policy number', 'policy', 'policyno', 'policy_number')) or 'Stage2_Status'].nunique():,} |")
     W.append("")
+
+    if csr_counts:
+        W.append("## Commission statement policy numbers (checked before Stage 2)\n")
+        W.append("commission_statement_records.policy_number is the source of truth. Some policies were "
+                 "created twice before go-live with a prefix or suffix on the number; this lists the "
+                 "statement number equal to the file number and any other statement number (duplicate) "
+                 "that contains it.\n")
+        W.append("| Group | Policies |")
+        W.append("|---|---:|")
+        for _label, _n in csr_counts.items():
+            W.append(f"| {_label} | {_n:,} |")
+        _diff_label = CSR_DUP_GROUPS["Different policy"]
+        if csr_counts.get(_diff_label):
+            W.append(f"\n⚠️ **{csr_counts[_diff_label]:,}** policy number(s) have a duplicate statement number on a "
+                     "different policy. Check these before confirming the update.")
+        if csr_report_path:
+            W.append(f"\nPolicy numbers: `{os.path.basename(csr_report_path)}`")
+        W.append("")
+
+    if oct_counts:
+        W.append(f"## DB mismatch and not found, by Oct cutoff ({OCT_SPLIT_CUTOFF})\n")
+        W.append("DB mismatch is split by the policy's latest policy_commission updated_at; "
+                 "not found is split by the file's effective date.\n")
+        W.append("| Group | Policies |")
+        W.append("|---|---:|")
+        _main_labels = [OCT_SPLIT_LABELS[k] for k in OCT_SPLIT_SHEETS]
+        for _label, _n in oct_counts.items():
+            if _n or _label in _main_labels:
+                W.append(f"| {_label} | {_n:,} |")
+        if oct_split_path:
+            W.append(f"\nPolicy numbers: `{os.path.basename(oct_split_path)}`")
+        W.append("")
 
     W.append("## What will change if you confirm the update\n")
     if not (n_post_new or n_replace or n_delete_only):
@@ -5183,6 +6380,16 @@ def write_readable_summary_md(
             W.append(f"- **{n_replace:,}** rule(s) differ from the file: the system rule is deleted and posted again.")
         if n_delete_only:
             W.append(f"- **{n_delete_only:,}** system rule(s) sit inside months the file now covers with other slabs; they are deleted only.")
+        W.append("")
+    if planned_counts:
+        W.append("## Why rules are deleted or posted\n")
+        W.append("| Action | Rules | Policies | Why | What changes in the system |")
+        W.append("|---|---:|---:|---|---|")
+        for _action, (_why, _what) in PLAN_ACTIONS.items():
+            _r, _p = planned_counts.get(_action, (0, 0))
+            W.append(f"| {_action} | {_r:,} | {_p:,} | {_md_escape(_why)} | {_md_escape(_what)} |")
+        if planned_changes_path:
+            W.append(f"\nEach rule, with the system values today and what is posted: `{os.path.basename(planned_changes_path)}`")
         W.append("")
     if n_blocked:
         W.append(f"⛔ **{n_blocked:,}** rule(s) are held back and will not be posted, because they failed the final checks. "
@@ -5243,6 +6450,31 @@ def write_readable_summary_md(
         amb_one,
         _amb_body,
     )
+
+    # 2b) Statement record failed the policy check (csr.policy_uuid / carrier)
+    if not df_stmt_failed.empty:
+        _pc = _find_col(df_stmt_failed, ("policy no", "policy number", "policy", "policyno", "policy_number"))
+        _prc = _find_col(df_stmt_failed, ("product", "product name", "product_name", "normalized_product_name"))
+        stmt_rows = []
+        _seen_stmt = set()
+        for _, row in df_stmt_failed.iterrows():
+            pol = str(row.get(_pc, "") if _pc else "").strip()
+            if pol in _seen_stmt:
+                continue
+            _seen_stmt.add(pol)
+            stmt_rows.append((pol, str(row.get(_prc, "") if _prc else "").strip(), str(row.get("Stage2_Unmatched_Reason", ""))))
+        W.append(f"## Statement record failed the policy check ({len(stmt_rows):,})\n")
+        W.append("The policy uuid comes from commission_statement_records.policy_uuid. It must exist in the "
+                 "policies table, and the statement's carrier (commission_statements.carrier_uuid) must equal "
+                 "policies.carrier_id. These policies failed that check and were **not compared or updated**.\n")
+        W.append("| Policy | Product | Why |")
+        W.append("|---|---|---|")
+        for i, (pol, prod, why) in enumerate(stmt_rows):
+            if i >= MD_MAX_ITEMS_PER_SECTION:
+                W.append(f"\n_…and {len(stmt_rows) - MD_MAX_ITEMS_PER_SECTION:,} more; see the Excel report._")
+                break
+            W.append(f"| {_md_escape(pol)} | {_md_escape(prod)} | {_md_escape(why)} |")
+        W.append("")
 
     # 3) Stage 1 errors
     def _s1_body(g):
@@ -5633,6 +6865,7 @@ def main():
         agency_id=agency_id,
         dry_run=dry_run_mode,
         tolerance=args.tolerance,
+        report_dir=output_dir,
     )
     db_mgr.close()
 
@@ -5666,6 +6899,41 @@ def main():
         print(f" ⚠️ Excluded {len(invalid_user_uuid_payloads):,} payload(s) that failed split validation. Logged to: {missing_uuid_file}")
 
     df_all_unmatched = pd.concat([df_stage1_invalid, df_stage2_unmatched], ignore_index=True)
+
+    # Oct split reference: DB mismatches by policy_commission updated_at, not-found by file
+    # effective date. Written before any DELETE / POST so it reflects the DB as validated.
+    oct_split_path = ""
+    oct_counts: Dict[str, int] = {}
+    try:
+        oct_report = build_oct_split_report(df_stage2_matched, df_stage2_unmatched)
+        oct_counts = oct_split_counts(oct_report)
+        oct_split_path = write_oct_split_excel(oct_report, output_dir)
+        print("\n----------------------------------------------------------")
+        print(f"DB MISMATCH / NOT FOUND BY OCT CUTOFF ({OCT_SPLIT_CUTOFF})")
+        print("----------------------------------------------------------")
+        for label, n in oct_counts.items():
+            if n or label in [OCT_SPLIT_LABELS[k] for k in OCT_SPLIT_SHEETS]:
+                print(f"   {label:<52} - {n:,} {'policy' if n == 1 else 'policies'}")
+        print(f" 📁 Oct split policies: {oct_split_path}")
+    except Exception as e:
+        print(f"⚠️ Failed to build the Oct split report: {e}")
+
+    # Planned changes: what would be deleted, deleted and posted again, posted new or held,
+    # with why and what changes. Written before any DELETE / POST.
+    planned_changes_path = ""
+    planned_counts: Dict[str, Tuple[int, int]] = {}
+    try:
+        df_planned = build_planned_changes(unique_missing_payloads, unique_mismatch_payloads, invalid_user_uuid_payloads)
+        planned_counts = planned_changes_counts(df_planned)
+        planned_changes_path = write_planned_changes_excel(df_planned, output_dir)
+        print("\n----------------------------------------------------------")
+        print("PLANNED CHANGES (nothing changed yet)")
+        print("----------------------------------------------------------")
+        for _action, (_rules, _pols) in planned_counts.items():
+            print(f"   {_action:<26} - {_rules:,} rule(s), {_pols:,} {'policy' if _pols == 1 else 'policies'}")
+        print(f" 📁 Planned changes (why / what changes): {planned_changes_path}")
+    except Exception as e:
+        print(f"⚠️ Failed to build the planned changes report: {e}")
 
     # Phase 2 Exports
     phase2_matched_path, phase2_unmatched_path = export_phase2_reports(df_stage2_matched, df_stage2_unmatched, output_dir)
@@ -5801,6 +7069,13 @@ def main():
     print(f" 📁 Phase 2 Unmatched   : {phase2_unmatched_path}")
     if snapshot_path:
         print(f" 📁 DB Snapshot File    : {snapshot_path}")
+    if oct_split_path:
+        print(f" 📁 Oct Split Policies  : {oct_split_path}")
+    _csr_dup_path = getattr(db_mgr, "csr_duplicate_report_path", "") or ""
+    if _csr_dup_path:
+        print(f" 📁 Statement Policy Nos: {_csr_dup_path}")
+    if planned_changes_path:
+        print(f" 📁 Planned Changes     : {planned_changes_path}")
     print("=========================================================================================")
     # Write the readable markdown summary (one entry per policy + month band)
     md_summary_path = os.path.join(output_dir, f"validation_summary_{run_version}.md")
@@ -5829,6 +7104,12 @@ def main():
             mismatch_payloads=unique_mismatch_payloads,
             blocked_payloads=invalid_user_uuid_payloads,
             snapshot_path=snapshot_path,
+            oct_counts=oct_counts,
+            oct_split_path=oct_split_path,
+            csr_counts=getattr(db_mgr, "csr_duplicate_counts", {}) or {},
+            csr_report_path=getattr(db_mgr, "csr_duplicate_report_path", "") or "",
+            planned_counts=planned_counts,
+            planned_changes_path=planned_changes_path,
         )
     except Exception as e:
         print(f"⚠️ Failed to write markdown summary: {e}")
@@ -5879,6 +7160,13 @@ def main():
     )
     post_payloads = all_candidate_payloads
     do_api_delete = False
+    # Outcome of the DELETE / POST flow, for the final policy report (set on every path)
+    deleted_ok: Set[str] = set()
+    deleted_failed: Set[str] = set()
+    delete_fail_reasons: Dict[str, str] = {}
+    post_results: List[dict] = []
+    post_skipped_reason: Optional[str] = None
+    not_run_reason = ""
 
     # One machine-readable line for the UI (ui/runner.parse_gate_hints): lets it hide the
     # DELETE/POST confirmation when there is nothing to delete or post.
@@ -5926,6 +7214,7 @@ def main():
             print(f"   Delete SQL generated: {delete_sql_path}")
         print("   Use --force-post-mismatches to API-DELETE mismatches then POST,")
         print("   or --post-missing-only to POST missing rules without delete.")
+        not_run_reason = "DELETE / POST not run (--skip-delete-gate without --force-post-mismatches)"
     else:
         delete_approved = bool(args.force_post_mismatches) or (
             bool(args.skip_delete_gate) and missing_only
@@ -6019,12 +7308,6 @@ def main():
                 f"({len(post_payloads)} payload(s); mismatches excluded)."
             )
 
-        deleted_ok: Set[str] = set()
-        deleted_failed: Set[str] = set()
-        delete_fail_reasons: Dict[str, str] = {}
-        post_results: List[dict] = []
-        post_skipped_reason: Optional[str] = None
-
         if delete_approved and do_api_delete and mismatch_uuids:
             print(f"\n🗑️  Deleting {delete_line_count} mismatch line(s) via API…")
             if delete_sql_path:
@@ -6056,6 +7339,8 @@ def main():
         elif delete_approved and not post_payloads:
             print("\nℹ️ Nothing to POST.")
         else:
+            if not post_skipped_reason:
+                not_run_reason = "DELETE / POST was not confirmed at the gate (answered n)"
             print("Stopped before API DELETE/POST. Re-run:")
             print("  python validate_policy_commission_db.py -y --force-post-mismatches --skip-delete-gate")
             print("Or to POST missing only (no delete):")
@@ -6134,6 +7419,40 @@ def main():
                 print("   ⚠️ Could not connect to DB for post-update snapshot.")
         except Exception as pe:
             print(f"   ⚠️ Error fetching post-update DB snapshot: {pe}")
+
+    # One Excel for the whole run, after every DELETE / POST: updated, already matched and
+    # not updated policies (with every reason, comma separated).
+    try:
+        final_path, final_counts = write_final_policy_report(
+            output_dir,
+            df_input=df_comm,
+            df_override_on_hold=df_override_on_hold,
+            df_stage1_zero=df_stage1_zero,
+            df_stage1_valid=df_stage1_valid,
+            df_stage1_invalid=df_stage1_invalid,
+            df_stage2_matched=df_stage2_matched,
+            df_stage2_ambiguous=df_stage2_ambiguous,
+            df_stage2_unmatched=df_stage2_unmatched,
+            missing_payloads=unique_missing_payloads,
+            mismatch_payloads=unique_mismatch_payloads,
+            blocked_payloads=invalid_user_uuid_payloads,
+            post_payloads=post_payloads,
+            post_results=post_results,
+            deleted_ok=deleted_ok,
+            deleted_failed=deleted_failed,
+            delete_fail_reasons=delete_fail_reasons,
+            post_skipped_reason=post_skipped_reason,
+            not_run_reason=not_run_reason,
+            run_note="Dry run: nothing was compared with the DB or changed" if dry_run_mode else "",
+        )
+        print("\n" + "=" * 80)
+        print("FINAL POLICY UPDATE REPORT")
+        print("=" * 80)
+        for _k, _v in final_counts.items():
+            print(f"   {_k:<54} - {_v:,}")
+        print(f" 📁 Final policy report: {final_path}")
+    except Exception as fe:
+        print(f"⚠️ Could not write the final policy report: {fe}")
 
 if __name__ == "__main__":
     main()

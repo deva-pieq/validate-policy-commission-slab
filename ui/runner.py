@@ -19,6 +19,7 @@ from typing import Callable, List, Optional
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UPLOADS_DIR = REPO_ROOT / "ui_uploads"
 DB_OUTPUT_ROOT = REPO_ROOT / "pipeline_output" / "commission_validation_db"
+PRODUCT_AGENT_OUTPUT_ROOT = REPO_ROOT / "pipeline_output" / "policy_product_agent_check"
 
 # on_line(text, replace): replace=True overwrites the previous (progress) line
 LogCallback = Callable[[str, bool], None]
@@ -127,6 +128,7 @@ DB_ARTIFACT_PATTERNS = [
     "post_api_failures_*.log",
     "delete_api_failures_*.log",
     "policy_update_status_*.xlsx",
+    "final_policy_update_report_*.xlsx",
     "updated_policies_*.csv",
 ]
 
@@ -135,6 +137,45 @@ APL_ARTIFACT_PATTERNS = [
     "apl_annotated_validation_*.xlsx",
     "apl_annotated_validation_*.csv",
 ]
+
+
+PRODUCT_AGENT_ARTIFACT_PATTERNS = [
+    "policy_product_agent_check_*.xlsx",
+    "policy_product_agent_update_*.sql",
+    "policy_duplicate_user_update_*.sql",
+]
+
+
+def build_product_agent_argv(
+    file_path: str,
+    *,
+    agency_id: int = 5,
+    norm_file: Optional[str] = None,
+    agent_roster: Optional[str] = None,
+    policy_mapping: Optional[str] = None,
+    env_file: str = ".env",
+    output_dir: str = "pipeline_output/policy_product_agent_check",
+) -> List[str]:
+    """validate_policy_product_agent.py: read-only product + writing agent check."""
+    argv = [
+        sys.executable,
+        str(REPO_ROOT / "validate_policy_product_agent.py"),
+        "--file",
+        file_path,
+        "--agency-id",
+        str(agency_id),
+        "--env-file",
+        env_file,
+        "--output-dir",
+        output_dir,
+    ]
+    if norm_file:
+        argv.extend(["--norm-file", norm_file])
+    if agent_roster:
+        argv.extend(["--agent-roster", agent_roster])
+    if policy_mapping:
+        argv.extend(["--policy-mapping", policy_mapping])
+    return argv
 
 
 def _db_base_argv(
@@ -343,11 +384,13 @@ def run_command(
     handle_out: Optional[dict] = None,
     cwd: Optional[str] = None,
     stdin_text: Optional[str] = None,
+    output_root: Optional[Path] = None,
 ) -> RunResult:
     """
     Run argv, stream lines to on_line, support cooperative cancel via cancel_check.
     If handle_out dict is provided, stores ProcessHandle under key 'handle'.
     Optional stdin_text is written once then stdin closed (for declining prompts).
+    output_root: where the script writes its v<ts> run folders (default: DB validator output).
     """
     started = time.time()
     env = os.environ.copy()
@@ -501,7 +544,7 @@ def run_command(
     if cancelled:
         exit_code = -1
 
-    out_dir, ver_dir = find_newest_output_dir(started)
+    out_dir, ver_dir = find_newest_output_dir(started, root=output_root)
     return RunResult(
         exit_code=exit_code,
         log_text="".join(lines),

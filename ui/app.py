@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import dotenv_values
@@ -24,10 +25,13 @@ from dotenv import dotenv_values
 from runner import (
     APL_ARTIFACT_PATTERNS,
     DB_ARTIFACT_PATTERNS,
+    PRODUCT_AGENT_ARTIFACT_PATTERNS,
+    PRODUCT_AGENT_OUTPUT_ROOT,
     REPO_ROOT,
     build_apl_argv,
     build_db_post_argv,
     build_db_validate_argv,
+    build_product_agent_argv,
     gate_has_work,
     list_artifacts,
     parse_gate_hints,
@@ -45,31 +49,11 @@ st.set_page_config(
 
 
 def _inject_layout_css() -> None:
-    """Keep the main pane scrollable; Streamlit defaults often clip tall pages."""
+    """Page padding and log styling. Scrolling is left to Streamlit: forcing height / overflow
+    on several nested containers made the page stop scrolling."""
     st.markdown(
         """
 <style>
-  /* Let the page / main pane scroll instead of clipping content */
-  html, body, #root, .stApp {
-    height: 100% !important;
-    overflow-y: auto !important;
-  }
-  [data-testid="stAppViewContainer"] {
-    overflow: auto !important;
-    height: 100% !important;
-  }
-  [data-testid="stAppViewContainer"] > .main,
-  section.main,
-  [data-testid="stMain"],
-  [data-testid="stMain"] > div {
-    overflow-y: auto !important;
-    overflow-x: hidden !important;
-    height: auto !important;
-    max-height: none !important;
-  }
-  [data-testid="stMain"] {
-    height: 100% !important;
-  }
   .block-container {
     padding-top: 1.25rem !important;
     padding-bottom: 4rem !important;
@@ -127,6 +111,10 @@ def _init_state():
         "apl_file_path": None,
         "apl_cancel": False,
         "apl_running": False,
+        "pa_log": "",
+        "pa_result": None,
+        "pa_cancel": False,
+        "pa_running": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -181,7 +169,8 @@ def _sidebar_common(env: dict) -> dict:
 
 
 LOG_MAX_CHARS = 80000
-LOG_BOX_HEIGHT = 520
+# Kept short: the log is an iframe, and the mouse wheel over it scrolls the log, not the page.
+LOG_BOX_HEIGHT = 360
 
 
 def _log_tail(text: str) -> str:
@@ -351,7 +340,9 @@ def tab_db_validation(shared: dict, env: dict):
         st.markdown("### Reports")
         st.caption(f"Output folder: `{result.output_dir}`")
         artifacts = list_artifacts(result.output_dir, DB_ARTIFACT_PATTERNS)
-        _download_buttons(artifacts, "db_art")
+        # Collapsed so the update gate below stays close to the log.
+        with st.expander(f"Download reports ({len(artifacts)} files)", expanded=False):
+            _download_buttons(artifacts, "db_art")
 
         hints = parse_gate_hints(result.log_text or "")
         st.markdown("---")
@@ -429,7 +420,8 @@ def tab_db_validation(shared: dict, env: dict):
                     st.session_state.db_file_path,
                     mode=post_mode,
                     agency_id=shared["agency_id"],
-                    tolerance=float(st.session_state.get("db_tol") or 0.02),
+                    # 0 is a valid tolerance: fall back to 0.02 only when no value was set
+                    tolerance=float(0.02 if st.session_state.get("db_tol") is None else st.session_state["db_tol"]),
                     dry_run=bool(st.session_state.get("db_dry")),
                     skip_normalize=bool(st.session_state.get("db_skip_norm")),
                     rate_sheet=rate,
@@ -557,22 +549,197 @@ def tab_apl_validation(shared: dict, env: dict):
         _download_buttons(artifacts, "apl_art")
 
 
+PA_RESULT_SHEETS = (
+    "Matched",
+    "Product unmatched",
+    "Writing agent unmatched",
+    "Pay-to agent unmatched",
+    "Both unmatched",
+    "Needs review",
+    "Duplicate user",
+    "Not checked",
+)
+
+
+def _read_product_agent_report(output_dir: Optional[str]):
+    """(sheets dict, xlsx path, [sql paths]) of the newest product/agent report in output_dir."""
+    xlsx = list_artifacts(output_dir, ["policy_product_agent_check_*.xlsx"])
+    sql = [
+        found[-1]
+        for found in (
+            list_artifacts(output_dir, ["policy_product_agent_update_*.sql"]),
+            list_artifacts(output_dir, ["policy_duplicate_user_update_*.sql"]),
+        )
+        if found
+    ]
+    if not xlsx:
+        return None, None, sql
+    try:
+        sheets = pd.read_excel(xlsx[-1], sheet_name=None, dtype=str).copy()
+    except Exception as e:  # file still open / damaged
+        st.warning(f"Could not read {xlsx[-1].name}: {e}")
+        sheets = None
+    return sheets, xlsx[-1], sql
+
+
+def tab_product_agent(shared: dict, env: dict):
+    st.subheader("3 · Policy product + writing agent check")
+    st.markdown(
+        "Read-only. Normalizes each sheet product and checks that the ICM policy has the same "
+        "**product**, **writing agent** and **pay-to agent** (both compared with the highest-order "
+        "person on the sheet). Policies with several products or writing agents in the file are "
+        "compared and flagged **Needs review**; same person under another user uuid is flagged "
+        "**Duplicate user**. Writes an Excel, an update SQL for the unmatched fields and a separate "
+        "duplicate user SQL. **The SQL is never run from here.**"
+    )
+
+    uploaded = st.file_uploader(
+        "Commission upload (CSV / Excel)",
+        type=["csv", "xlsx", "xls"],
+        key="pa_upload",
+    )
+    with st.expander("Normalization / roster / mapping", expanded=False):
+        c1, c2 = st.columns(2)
+        with c1:
+            norm_upload = st.file_uploader("Norm file", type=["xlsx", "xls", "csv"], key="pa_norm_up")
+            norm_path = st.text_input("Norm file path", value=env.get("NORM_FILE_PATH") or "", key="pa_norm_path")
+            roster_upload = st.file_uploader("Agent roster", type=["xlsx", "xls", "csv"], key="pa_roster_up")
+            roster_path = st.text_input(
+                "Agent roster path", value=env.get("AGENT_ROSTER_PATH") or "", key="pa_roster_path"
+            )
+        with c2:
+            mapping_upload = st.file_uploader("Policy mapping", type=["xlsx", "xls", "csv"], key="pa_map_up")
+            mapping_path = st.text_input("Policy mapping path (applied when set)", value="", key="pa_map_path")
+        _np = norm_path.strip()
+        if not norm_upload and _np and not (Path(_np).is_file() or (REPO_ROOT / _np).is_file()):
+            st.warning(
+                f"Norm file path not found: `{_np}`. The check will use `Truth+Sheets/Normalised Product "
+                "Name*.xlsx` if present, otherwise it stops. Upload the sheet or fix NORM_FILE_PATH in `.env`."
+            )
+        elif not (norm_upload or _np):
+            st.info("No norm file set: the check will use `Truth+Sheets/Normalised Product Name*.xlsx`.")
+
+    log_box = st.empty()
+    status_box = st.empty()
+    run_col, cancel_col = st.columns([3, 1])
+    run_clicked = run_col.button("▶ Run product + writing agent check", type="primary",
+                                 use_container_width=True, key="pa_run")
+    cancel_clicked = cancel_col.button("⏹ Cancel", use_container_width=True, key="pa_cancel_btn")
+    if cancel_clicked:
+        st.session_state.pa_cancel = True
+
+    if run_clicked:
+        if uploaded is None:
+            st.error("Upload a commission CSV or Excel file.")
+        else:
+            saved = save_uploaded_file(uploaded, run_id=f"pa_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+            st.session_state.pa_cancel = False
+            st.session_state.pa_running = True
+            st.session_state.pa_log = ""
+            st.session_state.pa_result = None
+
+            norm = _save_optional_upload(norm_upload, "pa_norm") or (norm_path.strip() or None)
+            roster = _save_optional_upload(roster_upload, "pa_roster") or (roster_path.strip() or None)
+            mapping = _save_optional_upload(mapping_upload, "pa_mapping") or (mapping_path.strip() or None)
+            argv = build_product_agent_argv(
+                str(saved),
+                agency_id=shared["agency_id"],
+                norm_file=norm,
+                agent_roster=roster,
+                policy_mapping=mapping,
+                env_file=shared["env_file"],
+            )
+            status_box.info("Running product + writing agent check (read-only)…")
+            buf: List[str] = []
+            on_line = _make_throttled_on_line(buf, "pa_log", log_box)
+            result = run_command(
+                argv,
+                on_line=on_line,
+                cancel_check=lambda: bool(st.session_state.get("pa_cancel")),
+                output_root=PRODUCT_AGENT_OUTPUT_ROOT,
+            )
+            _render_log(log_box, st.session_state.get("pa_log") or "\n".join(buf))
+            st.session_state.pa_result = result
+            st.session_state.pa_running = False
+            if result.exit_code == 0:
+                status_box.success(f"Check finished. Output: `{result.output_dir}`")
+            elif result.exit_code == -1:
+                status_box.warning("Run cancelled.")
+            else:
+                status_box.error(f"Check exited with code {result.exit_code}. See the log.")
+
+    if st.session_state.pa_log:
+        if not run_clicked:
+            _render_log(log_box, st.session_state.pa_log)
+        with st.expander("Copy full console log", expanded=False):
+            st.code(_log_tail(st.session_state.pa_log), language="text")
+
+    result = st.session_state.pa_result
+    if not (result and result.output_dir and result.exit_code == 0):
+        return
+
+    sheets, xlsx_path, sql_paths = _read_product_agent_report(result.output_dir)
+    st.markdown("### Results")
+    st.caption(f"Output folder: `{result.output_dir}`")
+    if sheets:
+        st.caption("Needs review and Duplicate user are flags: a policy there also has its own result.")
+        metric_cols = st.columns(4) + st.columns(4)
+        for col, name in zip(metric_cols, PA_RESULT_SHEETS):
+            df = sheets.get(name)
+            n = 0 if df is None else int(df["Policy No (file)"].nunique()) if "Policy No (file)" in df.columns else len(df)
+            col.metric(name, f"{n:,}")
+
+        view_tabs = st.tabs(list(PA_RESULT_SHEETS) + ["All policies", "Summary"])
+        for vt, name in zip(view_tabs, list(PA_RESULT_SHEETS) + ["All policies", "Summary"]):
+            with vt:
+                df = sheets.get(name)
+                if df is None or df.empty:
+                    st.info("No policies in this group.")
+                    continue
+                query = st.text_input("Filter (policy no, product, agent…)", key=f"pa_filter_{name}")
+                if query.strip():
+                    q = query.strip().lower()
+                    mask = df.fillna("").astype(str).apply(lambda r: q in " ".join(r).lower(), axis=1)
+                    df = df[mask]
+                st.caption(f"{len(df):,} row(s)")
+                st.dataframe(df, use_container_width=True, hide_index=True)
+
+    for sql_path in sql_paths:
+        try:
+            sql_text = sql_path.read_text(encoding="utf-8")
+        except OSError as e:
+            sql_text = f"-- could not read {sql_path.name}: {e}"
+        n_updates = sql_text.count("UPDATE policies")
+        title = "Duplicate user SQL" if "duplicate_user" in sql_path.name else "Update SQL"
+        with st.expander(f"{title} ({n_updates:,} UPDATE statement(s), not executed)", expanded=False):
+            st.caption("Review before running. Each UPDATE also checks the current value in its WHERE clause.")
+            st.code(_log_tail(sql_text), language="sql")
+
+    st.markdown("### Downloads")
+    _download_buttons(list_artifacts(result.output_dir, PRODUCT_AGENT_ARTIFACT_PATTERNS), "pa_art")
+
+
 def main():
     _init_state()
     _inject_layout_css()
     env = _env_defaults()
     st.title("Commission Validators")
     st.caption(
-        "Local UI for `validate_policy_commission_db.py` and `validate_apl_vs_db_after_import.py`. "
+        "Local UI for `validate_policy_commission_db.py`, `validate_apl_vs_db_after_import.py` "
+        "and `validate_policy_product_agent.py`. "
         f"Repo: `{REPO_ROOT}`"
     )
 
     shared = _sidebar_common(env)
-    tab1, tab2 = st.tabs(["DB validation + POST gate", "Post-import APL validation"])
+    tab1, tab2, tab3 = st.tabs(
+        ["DB validation + POST gate", "Post-import APL validation", "Product + writing agent check"]
+    )
     with tab1:
         tab_db_validation(shared, env)
     with tab2:
         tab_apl_validation(shared, env)
+    with tab3:
+        tab_product_agent(shared, env)
 
 
 if __name__ == "__main__":
